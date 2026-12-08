@@ -208,6 +208,10 @@ def profile_project(db: DB, tax: Taxonomy, project_id: int, overrides: dict, roo
             fields[k] = ov[k]
     if ov or manifest:
         fields["override"] = dumps({**({"manifest": manifest} if manifest else {}), **ov})
+    if _apply_experiment_source(db, project_id, manifest):
+        caps["experiments"] = int(db.scalar("SELECT COUNT(*) FROM experiments WHERE project_id=? AND status='active'",
+                                            (project_id,), 0))
+        fields["capabilities"] = dumps(caps)
     db.update("projects", project_id, fields)
     _contextualise_result_experiments(db, project_id, readme_text + "\n" + report_text, flags)
     db.commit()
@@ -396,6 +400,22 @@ def _summary(page, page_text, descs, readme_text, db, project_id) -> str:
             p = re.sub(r"[*_`]", "", re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", p))
             return re.sub(r"\s+", " ", p)[:500]
     return descs[0] if descs else ""
+
+
+def _apply_experiment_source(db: DB, project_id: int, manifest: dict) -> bool:
+    """rts.yaml `experiments: sdk_only`: the project's own SDK log (results/rts_experiments.json) is its experiment list.
+    Results the terminal would otherwise infer for it (prose, report tables, other results files) keep their rows with
+    status 'replaced', so they are neither shown nor counted. Applied in both directions on every profile, and only while
+    at least one SDK entry is active, so a missing or unreadable log never hides everything. True if any row changed."""
+    want = str((manifest or {}).get("experiments") or "").strip().lower() == "sdk_only"
+    n_sdk = db.scalar("SELECT COUNT(*) FROM experiments WHERE project_id=? AND source_kind='sdk' AND status='active'",
+                      (project_id,), 0)
+    if want and n_sdk:
+        cur = db.execute("UPDATE experiments SET status='replaced' WHERE project_id=? AND status='active' "
+                         "AND COALESCE(source_kind, '') != 'sdk'", (project_id,))
+    else:
+        cur = db.execute("UPDATE experiments SET status='active' WHERE project_id=? AND status='replaced'", (project_id,))
+    return cur.rowcount > 0
 
 
 def _contextualise_result_experiments(db: DB, project_id: int, text: str, flags: list) -> None:

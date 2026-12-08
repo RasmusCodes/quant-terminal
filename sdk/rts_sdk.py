@@ -23,10 +23,14 @@ __all__ = ["write_manifest", "publish_signals", "log_experiment"]
 
 
 def write_manifest(path: str | Path = ".", name: str | None = None, category: str | None = None, summary: str | None = None,
-                   companies: list[str] | None = None, data_sources: list[str] | None = None, outputs: list[str] | None = None) -> Path:
-    """Write rts.yaml at the project root (simple YAML, no dependency)."""
+                   companies: list[str] | None = None, data_sources: list[str] | None = None, outputs: list[str] | None = None,
+                   experiments: str | None = None) -> Path:
+    """Write rts.yaml at the project root (simple YAML, no dependency).
+
+    experiments="sdk_only": results/rts_experiments.json (log_experiment) is the project's experiment list, and results the
+    terminal would otherwise infer from its documents are not shown (they come back if the log has no readable entry)."""
     lines = ["# RTS quant terminal manifest (optional). See sdk/rts_sdk.py."]
-    for key, val in (("name", name), ("category", category), ("summary", summary)):
+    for key, val in (("name", name), ("category", category), ("summary", summary), ("experiments", experiments)):
         if val:
             lines.append(f"{key}: {json.dumps(val)}")
     for key, vals in (("companies", companies), ("data_sources", data_sources), ("outputs", outputs)):

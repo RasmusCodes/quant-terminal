@@ -31,3 +31,42 @@ def test_sdk_roundtrip(tmp_path, monkeypatch):
     assert e and e["oos"] == 1 and e["costs"] == "stated" and e["result_kind"] == "historical_backtest"
     sigs = {r["instrument"]: r["direction"] for r in db.all("SELECT instrument, direction FROM signals WHERE active=1 AND source_kind='project_output'")}
     assert sigs == {"NVDA": 1, "AMD": -1}
+
+
+def test_sdk_only_manifest_replaces_inferred_experiments(tmp_path, monkeypatch):
+    """rts.yaml experiments: sdk_only -> the SDK log is the experiment list; results inferred from prose are kept but not
+    shown, stay hidden across unchanged syncs, and come back when the flag goes."""
+    proj = tmp_path / "ws" / "mixed-study"
+    (proj / "docs").mkdir(parents=True)
+    (proj / "README.md").write_text("# Mixed study\n\nReal bank data and a synthetic network experiment.\n", encoding="utf-8")
+    (proj / "docs" / "REPORT.md").write_text(
+        "# Report\n\n## Results\n\nOn synthetic networks the signal had a Sharpe ratio of 1.4 (t = 3.2, p = 0.001).\n\n"
+        "The network measure predicts deposit outflows with t = -0.19 (p = 0.85).\n", encoding="utf-8")
+    rts_sdk.log_experiment("A1 network measure vs deposit outflows", {"t_stat": -0.19, "p_value": 1.0},
+                           path=proj / "results" / "rts_experiments.json", oos=False, result_kind="statistical_study")
+    monkeypatch.setenv("RTS_WORKSPACE_ROOTS", str(tmp_path / "ws"))
+    s = config.load("private", tmp_path / "data")
+
+    def sync_and_count():
+        r = sync.run(s, trigger="test", only={"local"})
+        assert r["status"] in ("ok", "partial"), r
+        db = DB(s.db_path)
+        pid = db.scalar("SELECT id FROM projects WHERE slug='mixed-study'")
+        rows = db.all("SELECT source_kind, status FROM experiments WHERE project_id=?", (pid,))
+        caps = __import__("json").loads(db.scalar("SELECT capabilities FROM projects WHERE id=?", (pid,)))
+        return ({(x["source_kind"] == "sdk", x["status"]) for x in rows}, caps["experiments"],
+                sum(1 for x in rows if x["source_kind"] != "sdk"))
+
+    rts_sdk.write_manifest(proj, name="Mixed study", category="research_tools")
+    kinds, n_shown, n_inferred = sync_and_count()
+    assert n_inferred >= 1 and kinds == {(True, "active"), (False, "active")}      # without the flag: both shown
+
+    rts_sdk.write_manifest(proj, name="Mixed study", category="research_tools", experiments="sdk_only")
+    kinds, n_shown, _ = sync_and_count()
+    assert kinds == {(True, "active"), (False, "replaced")} and n_shown == 1
+    kinds, n_shown, _ = sync_and_count()                                            # nothing changed: still replaced
+    assert kinds == {(True, "active"), (False, "replaced")} and n_shown == 1
+
+    rts_sdk.write_manifest(proj, name="Mixed study", category="research_tools")    # flag removed: inferred ones return
+    kinds, n_shown, _ = sync_and_count()
+    assert kinds == {(True, "active"), (False, "active")} and n_shown == 1 + n_inferred

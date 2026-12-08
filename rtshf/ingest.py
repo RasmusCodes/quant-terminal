@@ -169,7 +169,9 @@ def purge_document_content(db: DB, doc_id: int) -> None:
     db.execute("DELETE FROM chunks WHERE document_id=?", (doc_id,))
     db.execute("DELETE FROM mentions WHERE document_id=?", (doc_id,))
     db.execute("UPDATE findings SET status='stale' WHERE document_id=? AND status='active'", (doc_id,))
-    db.execute("UPDATE experiments SET status='stale' WHERE document_id=? AND status IN ('active','superseded')", (doc_id,))
+    # 'replaced' (rts.yaml experiments: sdk_only) re-enters the cycle too, so a result that is no longer extracted goes
+    db.execute("UPDATE experiments SET status='stale' WHERE document_id=? AND status IN ('active','superseded','replaced')",
+               (doc_id,))
 
 
 def refresh_superseded(db: DB) -> dict:
@@ -462,7 +464,8 @@ def _ingest_result(ctx: Ctx, source, project_id, root: Path, e: FileEntry, h: st
         if doc:
             doc_id = doc["id"]
             db.update("documents", doc_id, row)
-            db.execute("UPDATE experiments SET status='stale' WHERE document_id=? AND status IN ('active','superseded')", (doc_id,))
+            db.execute("UPDATE experiments SET status='stale' WHERE document_id=? AND status IN ('active','superseded','replaced')",
+                       (doc_id,))
         else:
             row["first_seen"] = now_iso()
             doc_id = db.insert("documents", row)
