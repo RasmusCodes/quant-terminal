@@ -22,7 +22,7 @@ DECAY_TERMS = re.compile(r"(decay\w*|flat since|stopped working|no longer (?:wor
                          r"did not survive|fails out-of-sample|failed out-of-sample)", re.I)
 
 
-ALERT_RULES = "2026-12-12.2"     # version of the rules below; the backlog is consolidated once when it changes
+ALERT_RULES = "2026-12-13.2"     # version of the rules below; the backlog is consolidated once when it changes
 CONN_PER_RUN = 8                  # new speculative-connection alerts per sync, strongest first
 CONN_MIN_SALIENCE = 0.2           # both projects must cover the company, not just name it in passing
 
@@ -258,14 +258,16 @@ def run(ctx) -> dict:
             continue
         d = loads(c["detail"], {}) or {}
         b, a = d.get("before") or {}, d.get("after") or {}
-        drops = []
+        drops, sig = [], []
         for m in ("sharpe", "alpha", "ic", "t_stat", "ann_return", "hit_rate"):
             if m in b and m in a and b[m] is not None and a[m] is not None and a[m] < b[m] - max(0.3 * abs(b[m]), 0.1):
                 drops.append(f"{m} {b[m]:g} -> {a[m]:g}")
+                sig.append((m, b[m], a[m]))
         if not drops:
             continue
         related = _related(db, c["project_id"])
-        counts["decay"] += _alert(db, rid, f"decay:{c['project_id']}:{c['path']}:{sha1(dumps(a))[:10]}", "strategy_decay", "actual_update",
+        # keyed by project and the (rounded) numbers: the same result written to two files (a CSV and a report table) is one alert
+        counts["decay"] += _alert(db, rid, f"decay:{c['project_id']}:{_drop_signature(sig)}", "strategy_decay", "actual_update",
                                   "warning", f"Weaker results: {d.get('name', c['path'])[:120]}",
                                   "Metrics fell between syncs: " + ", ".join(drops) + ". Projects that share companies/themes "
                                   "(possibly affected, speculative): " + (", ".join(r["slug"] for r in related[:6]) or "none found"),
@@ -281,6 +283,8 @@ def run(ctx) -> dict:
         is_new = (f["first_seen"] or "") >= (run_start or "")
         if not is_new and not first_run:
             continue
+        if not first_run and _said_before(db, f):
+            continue                    # the same statement was already in the project (another document): not new evidence
         related = _related(db, f["project_id"])
         basis = "baseline" if first_run else "actual_update"
         counts["decay_text"] += _alert(db, rid, f"decaytext:{f['id']}", "strategy_decay", basis, "info" if first_run else "notice",
@@ -290,6 +294,7 @@ def run(ctx) -> dict:
                                        [{"kind": "finding", "id": f["id"], "path": f["path"], "url": f["url"], "line": f["line"]}],
                                        {"project_id": f["project_id"]})
 
+    _close_orphaned_impacts(db)
     # 6. gaps --------------------------------------------------------------------------------------
     counts["gaps"] += _gaps(db, rid)
     # 7. integration health ------------------------------------------------------------------------
@@ -314,7 +319,9 @@ def consolidate_backlog(db: DB) -> int:
       - impact alerts: one per changed project and call (they used to repeat for every new set of changed files and for
         every document stating the call);
       - 'new project' alerts for a source that joined a project already known (e.g. a private backup repository);
-      - one notice for all signal tables awaiting activation instead of one per table.
+      - one notice for all signal tables awaiting activation instead of one per table;
+      - weaker-results alerts: one per project and drop (the same result written to a CSV and a report table counted
+        twice); decay statements: one per project and statement (the first alert on it stays).
     The alert kept for a group takes the new key, so later syncs update it in place; the others are marked resolved.
     Alerts the user already set (seen/dismissed/resolved) keep that status. Logged in audit_log."""
     focus = _focus_symbols(db)
@@ -345,6 +352,23 @@ def consolidate_backlog(db: DB) -> int:
             src = db.one("SELECT * FROM sources WHERE key=?", (r["dedupe_key"][len("new:"):],))
             if src and src["project_id"] and _joined_known_project(db, src):
                 close.append(r)
+    for r in db.all("SELECT id, dedupe_key, status, updated_at FROM alerts WHERE dedupe_key LIKE 'gap:moved:%'"):
+        parts = r["dedupe_key"].split(":")              # old form gap:moved:<thesis id>:<month>
+        t = db.one("SELECT project_id, symbol FROM theses WHERE id=?", (int(parts[2]),)) if len(parts) == 4 and parts[2].isdigit() else None
+        if t and t["symbol"]:
+            groups[f"gap:moved:{t['project_id']}:{t['symbol']}:{parts[3]}"].append(r)
+    for r in db.all("SELECT id, dedupe_key, status, updated_at, detail FROM alerts WHERE dedupe_key LIKE 'decay:%'"):
+        parts = r["dedupe_key"].split(":")
+        m = re.search(r"Metrics fell between syncs: (.*?)\. Projects", r["detail"] or "")
+        drops = [(k, float(x), float(y)) for k, x, y in DROP_RX.findall(m.group(1))] if m else []
+        if len(parts) >= 2 and parts[1].isdigit() and drops:
+            groups[f"decay:{parts[1]}:{_drop_signature(drops)}"].append(r)
+    said: dict = defaultdict(list)
+    for r in db.all("""SELECT a.id, a.dedupe_key, a.status, f.project_id, f.text FROM alerts a
+                       JOIN findings f ON f.id = CAST(substr(a.dedupe_key, 11) AS INTEGER) WHERE a.dedupe_key LIKE 'decaytext:%'"""):
+        said[(r["project_id"], _norm_statement(r["text"]))].append(r)
+    for items in said.values():
+        close += sorted(items, key=lambda r: r["id"])[1:]
     renamed = 0
     for key, items in groups.items():
         items.sort(key=lambda r: (r["updated_at"] or "", r["id"]), reverse=True)
@@ -360,6 +384,48 @@ def consolidate_backlog(db: DB) -> int:
     db.audit("assistant", "alerts.consolidate", "alerts",
              {"rules": ALERT_RULES, "resolved": len(ids), "kept_and_rekeyed": renamed, "groups": len(groups)})
     return len(ids)
+
+
+DROP_RX = re.compile(r"(\w+) (-?[\d.]+(?:e[-+]?\d+)?) -> (-?[\d.]+(?:e[-+]?\d+)?)")
+
+
+def _drop_signature(drops: list[tuple]) -> str:
+    """Metric drops (name, before, after) rounded to 3 significant digits, so one result read from files of different
+    precision (-0.0957129 in a CSV, -0.0957 in a report table) gets one key."""
+    return sha1(",".join(f"{m}:{x:.3g}:{y:.3g}" for m, x, y in sorted(drops)))[:10]
+
+
+_LABEL = re.compile(r"^\s*(?:[-*•]\s*)?(?:(?:old|new|before|after|was|now|previous|prior|current|updated|v\d+)\s*[:\-–—]\s*)?", re.I)
+
+
+def _norm_statement(text: str | None) -> str:
+    """A statement without a leading old/new/before/after label, bullet, case or spacing differences."""
+    return re.sub(r"\s+", " ", _LABEL.sub("", text or "")).strip().lower()
+
+
+def _said_before(db: DB, f) -> bool:
+    """The same statement already appeared in the project before this finding (another document, an earlier copy,
+    or an old-vs-new table repeating it)."""
+    key = _norm_statement(f["text"])
+    return any(_norm_statement(r[0]) == key for r in db.all(
+        "SELECT text FROM findings WHERE project_id=? AND id != ? AND COALESCE(first_seen, '') < ?",
+        (f["project_id"], f["id"], f["first_seen"] or "")))
+
+
+def _close_orphaned_impacts(db: DB) -> int:
+    """An impact alert is about a project's current call on a company. When that project no longer states a call on it
+    (its document was removed, or only superseded versions are left), the alert closes by itself, saying so."""
+    n = 0
+    for a in db.all("SELECT id, dedupe_key FROM alerts WHERE kind='impact' AND status IN ('new','seen')"):
+        parts = a["dedupe_key"].split(":")
+        if len(parts) != 4 or not parts[2].isdigit() or re.fullmatch(r"[0-9a-f]{10}", parts[3]):
+            continue
+        if not db.scalar("SELECT COUNT(*) FROM theses WHERE project_id=? AND symbol=? AND status='active'",
+                         (int(parts[2]), parts[3]), 0):
+            db.execute("UPDATE alerts SET status='resolved', updated_at=?, detail=detail || ? WHERE id=?",
+                       (now_iso(), " Resolved by itself: that project no longer states a current call on this company.", a["id"]))
+            n += 1
+    return n
 
 
 def _related(db: DB, pid: int) -> list[dict]:
@@ -429,11 +495,16 @@ def _gaps(db: DB, rid: int) -> int:
         n += _alert(db, rid, f"gap:nomodel:{t['symbol']}:{t['name']}", "gap", "gap", "info", f"{t['symbol']} call has a target but no model file",
                     f"{t['name']} states a price target for {t['symbol']}, but no spreadsheet model for {t['symbol']} was found in any "
                     "project (it may live outside the workspace).", [{"kind": "thesis", "id": t["id"]}], {"thesis_id": t["id"], "symbol": t["symbol"]})
+    calls: dict = {}                    # one per call (project and company), not one per document stating it
     for t in db.all("SELECT t.*, d.title FROM theses t LEFT JOIN documents d ON d.id=t.document_id WHERE t.status='active' AND t.price_at_thesis IS NOT NULL"):
+        k = (t["project_id"], t["symbol"])
+        if k not in calls or (t["thesis_date"] or "", t["id"]) > (calls[k]["thesis_date"] or "", calls[k]["id"]):
+            calls[k] = t
+    for (pid, sym), t in calls.items():
         px = db.one("SELECT date, close FROM prices WHERE symbol=? ORDER BY date DESC LIMIT 1", (t["symbol"],))
         if px and px["date"] > (t["thesis_date"] or "") and abs(px["close"] / t["price_at_thesis"] - 1) > 0.15:
             move = px["close"] / t["price_at_thesis"] - 1
-            n += _alert(db, rid, f"gap:moved:{t['id']}:{px['date'][:7]}", "stale_thesis", "actual_update", "notice",
+            n += _alert(db, rid, f"gap:moved:{pid}:{sym}:{px['date'][:7]}", "stale_thesis", "actual_update", "notice",
                         f"{t['symbol']} moved {move * 100:+.0f}% since the thesis",
                         f"'{t['title']}' used ${t['price_at_thesis']:g} on {t['thesis_date']}; last close ${px['close']:g} on {px['date']}. "
                         "The upside and the call may need a refresh.", [{"kind": "thesis", "id": t["id"]}], {"thesis_id": t["id"]})

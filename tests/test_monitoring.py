@@ -95,6 +95,66 @@ def test_backlog_consolidation(tmp_path):
     assert sid
 
 
+def test_one_result_in_two_files_is_one_alert_and_a_repeated_statement_is_not_news(tmp_path):
+    db = DB(tmp_path / "t.db")
+    rid = _run(db, 0)
+    assert A._drop_signature([("t_stat", -0.0957129, -0.203962)]) == A._drop_signature([("t_stat", -0.0957, -0.204)])
+    det = lambda x, y: (f"Metrics fell between syncs: t_stat {x} -> {y}. Projects that share companies/themes "
+                        "(possibly affected, speculative): none found")
+    rows = [("decay:4:results/perf.csv:1111111111", det(-0.0957129, -0.203962)),      # the same result in a CSV ...
+            ("decay:4:reports/tables.md:2222222222", det(-0.0957, -0.204)),           # ... and in a report table
+            ("decay:4:reports/tables.md:3333333333", det(-0.3002, -0.4309))]          # a different result
+    for i, (k, d) in enumerate(rows):
+        db.insert("alerts", {"dedupe_key": k, "kind": "strategy_decay", "basis": "actual_update", "severity": "warning", "title": k,
+                             "detail": d, "status": "new", "created_at": f"2026-12-0{i + 1}", "updated_at": f"2026-12-0{i + 1}", "run_id": rid})
+    texts = [("H15 rejected: alpha t 1.16", "2026-11-20"), ("H15 rejected: alpha t 1.16", "2026-12-10"),
+             ("old: H15 rejected:  alpha t 1.16", "2026-12-11")]          # an old-vs-new table repeating it
+    fs = [db.insert("findings", {"fingerprint": f"f{i}", "project_id": 4, "text": t, "claim_type": "verified_result",
+                                 "status": "active", "first_seen": day}) for i, (t, day) in enumerate(texts)]
+    for fid in fs:
+        db.insert("alerts", {"dedupe_key": f"decaytext:{fid}", "kind": "strategy_decay", "basis": "actual_update", "severity": "notice",
+                             "title": "t", "detail": "", "status": "new", "created_at": "x", "updated_at": "x", "run_id": rid})
+    assert A.consolidate_backlog(db) == 3
+    st = {r["dedupe_key"]: r["status"] for r in db.all("SELECT dedupe_key, status FROM alerts")}
+    assert st[f"decay:4:{A._drop_signature([('t_stat', -0.0957, -0.204)])}"] == "new"
+    assert st["decay:4:results/perf.csv:1111111111"] == "resolved"
+    assert [st[f"decaytext:{i}"] for i in fs] == ["new", "resolved", "resolved"]     # the first alert on it stays
+    assert list(st.values()).count("new") == 3
+    first, later, table = (db.one("SELECT * FROM findings WHERE id=?", (i,)) for i in fs)
+    assert A._said_before(db, later) and A._said_before(db, table) and not A._said_before(db, first)
+
+
+def test_price_move_alert_is_one_per_call(tmp_path):
+    db = DB(tmp_path / "t.db")
+    rid = _run(db, 0)
+    ids = [db.insert("theses", {"fingerprint": fp, "symbol": "WIDG", "project_id": 3, "status": "active", "stance": "long",
+                                "price_at_thesis": 41.5, "thesis_date": day, "target_price": 52.2})
+           for fp, day in (("memo", "2026-11-29"), ("pdf", "2026-11-28"))]         # two documents stating one call
+    for i, tid in enumerate(ids):                                                    # alerts raised under the old rule
+        db.insert("alerts", {"dedupe_key": f"gap:moved:{tid}:2026-12", "kind": "stale_thesis", "basis": "actual_update",
+                             "severity": "notice", "title": "WIDG moved", "detail": "d", "status": "new", "created_at": "x",
+                             "updated_at": f"2026-12-1{i}", "run_id": rid})
+    assert A.consolidate_backlog(db) == 1
+    db.insert("prices", {"symbol": "WIDG", "date": "2026-12-10", "close": 48.2})
+    A._gaps(db, rid)
+    rows = {r["dedupe_key"]: r["status"] for r in db.all("SELECT dedupe_key, status FROM alerts WHERE kind='stale_thesis'")}
+    assert rows == {"gap:moved:3:WIDG:2026-12": "new", f"gap:moved:{ids[0]}:2026-12": "resolved"}
+
+
+def test_impact_alert_closes_when_the_project_has_no_call_left(tmp_path):
+    db = DB(tmp_path / "t.db")
+    rid = _run(db, 0)
+    db.insert("theses", {"fingerprint": "t1", "symbol": "GADG", "project_id": 2, "status": "active", "stance": "long"})
+    db.insert("theses", {"fingerprint": "t2", "symbol": "GADG", "project_id": 3, "status": "superseded", "stance": "long"})
+    for key in ("impact:5:2:GADG", "impact:5:3:GADG", "impact:5:7:0123456789"):
+        db.insert("alerts", {"dedupe_key": key, "kind": "impact", "basis": "actual_update", "severity": "notice", "title": key,
+                             "detail": "d.", "status": "new", "created_at": "x", "updated_at": "x", "run_id": rid})
+    assert A._close_orphaned_impacts(db) == 1
+    a = db.one("SELECT status, detail FROM alerts WHERE dedupe_key='impact:5:3:GADG'")
+    assert a["status"] == "resolved" and "no longer states a current call" in a["detail"]
+    assert db.scalar("SELECT COUNT(*) FROM alerts WHERE status='new'") == 2         # the live call, and an old-form key untouched
+
+
 def test_connections_need_real_coverage_and_a_link_not_already_known(tmp_path):
     db = DB(tmp_path / "t.db")
     eid = db.insert("entities", {"kind": "company", "key": "company:ACME", "name": "Acme Corp", "symbol": "ACME"})
