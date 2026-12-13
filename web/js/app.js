@@ -56,7 +56,7 @@ async function statusbar() {
     const ls = o.last_sync || {};
     const st = ls.status === "ok" ? "sd-ok" : ls.status === "partial" ? "sd-warn" : ls.status === "failed" ? "sd-bad" : "sd-idle";
     const when = ls.status === "running" ? `started ${ago(ls.started_at)}` : ago(ls.finished_at);
-    const nNew = (o.alerts || []).filter((a) => a.status === "new").length;
+    const nNew = o.counts && o.counts.alerts_new != null ? o.counts.alerts_new : (o.alerts || []).filter((a) => a.status === "new").length;
     $("#alerts-count").textContent = nNew;
     $("#alerts-dot").classList.toggle("on", nNew > 0);
     $("#mode-badge").textContent = STATIC ? "public" : o.mode;

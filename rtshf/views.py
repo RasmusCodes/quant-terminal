@@ -267,7 +267,10 @@ class Views:
                        "models": db.scalar("SELECT COUNT(*) FROM financial_models", default=0),
                        "signals": db.scalar("SELECT COUNT(*) FROM signals WHERE active=1", default=0),
                        "companies": db.scalar("SELECT COUNT(DISTINCT entity_id) FROM project_entities pe JOIN entities e ON e.id=pe.entity_id WHERE e.kind='company' AND pe.salience>=0.25", default=0),
-                       "sources": db.scalar("SELECT COUNT(*) FROM sources" + (" WHERE visibility='public'" if self.public else ""), default=0)},
+                       "sources": db.scalar("SELECT COUNT(*) FROM sources" + (" WHERE visibility='public'" if self.public else ""), default=0),
+                       # all unread alerts (the overview lists only the top 12), with the same kinds hidden in public mode
+                       "alerts_new": db.scalar("SELECT COUNT(*) FROM alerts WHERE status='new'"
+                                               + (" AND kind NOT IN ('gap','integration')" if self.public else ""), default=0)},
             "categories": [{"key": k, "label": self.tax.category_label(k), "n": v} for k, v in cats.most_common()],
             "recent_projects": [{k: p[k] for k in ("slug", "name", "category_label", "status", "last_activity", "summary", "relevance")}
                                 for p in projs[:10]],
