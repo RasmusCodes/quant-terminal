@@ -33,7 +33,8 @@ class Views:
                LEFT JOIN (SELECT project_id, COUNT(*) n FROM findings WHERE status='active' GROUP BY project_id) fc ON fc.project_id=p.id
                LEFT JOIN (SELECT project_id, group_concat(kind || '|' || visibility || '|' || COALESCE(url,'') || '|' || status, ';;') src
                           FROM sources GROUP BY project_id) sc ON sc.project_id=p.id
-               {'WHERE p.visibility=\'public\'' if self.public else ''} ORDER BY p.last_activity DESC""")
+               WHERE COALESCE(p.status, '') != 'removed'{' AND p.visibility=\'public\'' if self.public else ''}
+               ORDER BY p.last_activity DESC""")
         out = []
         for r in rows_to_dicts(rows, PJSON):
             r["sources"] = [dict(zip(("kind", "visibility", "url", "status"), s.split("|"))) for s in (r.pop("src") or "").split(";;") if s]

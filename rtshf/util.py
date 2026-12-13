@@ -115,6 +115,54 @@ def in_superseded_folder(rel: str) -> bool:
     return any(SUPERSEDED_DIR.search(p) for p in rel.lower().replace("\\", "/").split("/")[:-1])
 
 
+VERSION_DIR = re.compile(r"^v(?:ersion)?[_-]?(\d{1,3})$", re.I)                       # v5/, v6/, version_2/
+VERSION_IN_NAME = re.compile(r"(?:^|[_\-. ])(?:v|version[_-]?|draft[_-]?)(\d{1,3})(?=$|[_\-. ])", re.I)   # MEMO_v6, V5_REPORT, pitch_draft3
+DRAFT_DIR = re.compile(r"^drafts?$", re.I)
+FINISHED_TYPES = {"memo", "deck", "report", "paper"}
+
+
+def superseded_by_version(docs: list[tuple[str, str | None]]) -> set[str]:
+    """Paths (of one source's documents, given as (path, doc_type)) that an explicitly newer version replaces:
+      - everything under a version folder vN/ when the same parent folder also has vM/ with M > N;
+      - a file whose name differs from another file in the same folder only by a lower version number
+        (MODEL_REPORT_v6.md next to MODEL_REPORT_v7.md, any extension);
+      - everything under a drafts/ folder whose parent folder holds a finished document of the same kind
+        (pitch/drafts/* next to pitch/ACME_pitch.docx).
+    Files without a version number are never compared, so nothing is guessed."""
+    norm = [((p or "").replace("\\", "/"), t) for p, t in docs]
+    out: set[str] = set()
+    vdirs: dict = {}
+    fams: dict = {}
+    for p, _ in norm:
+        parts = p.split("/")
+        for i, seg in enumerate(parts[:-1]):
+            m = VERSION_DIR.match(seg)
+            if m:
+                vdirs.setdefault("/".join(parts[:i]), {}).setdefault(int(m.group(1)), []).append(p)
+        folder, _, name = p.rpartition("/")
+        stem = name.rsplit(".", 1)[0] if "." in name else name
+        ms = list(VERSION_IN_NAME.finditer(stem))
+        if ms:
+            m = ms[-1]
+            key = (folder, (stem[:m.start()] + "#" + stem[m.end():]).lower())
+            fams.setdefault(key, {}).setdefault(int(m.group(1)), []).append(p)
+    for groups in list(vdirs.values()) + list(fams.values()):
+        if len(groups) > 1:
+            top = max(groups)
+            for n, ps in groups.items():
+                if n < top:
+                    out.update(ps)
+    finished = {(p.rpartition("/")[0], t) for p, t in norm
+                if t in FINISHED_TYPES and not any(DRAFT_DIR.match(s) for s in p.split("/")[:-1])}
+    for p, t in norm:
+        parts = p.split("/")[:-1]
+        for i, seg in enumerate(parts):
+            if DRAFT_DIR.match(seg) and ("/".join(parts[:i]), t) in finished:
+                out.add(p)
+                break
+    return out
+
+
 def chunks_of(items: list, n: int) -> Iterable[list]:
     for i in range(0, len(items), n):
         yield items[i:i + n]

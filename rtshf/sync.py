@@ -6,7 +6,9 @@ A lock file prevents two syncs (scheduled + manual) from running at once.
 from __future__ import annotations
 
 import datetime as dt
+import fnmatch
 import os
+import re
 import time
 import traceback
 from collections import Counter
@@ -22,9 +24,9 @@ from .entities import build_linker, ensure_theme_entities, load_master
 from .ingest import Ctx, extract_from_text_doc, process_files, refresh_superseded, remove_document, store_text_document
 from .taxonomy import Taxonomy
 from .textproc import Parsed
-from .util import HttpClient, dumps, log, now_iso, read_text, sha1, slugify
+from .util import HttpClient, dumps, loads, log, now_iso, read_text, sha1, slugify
 
-EXTRACTOR_VERSION = "2026-11-25.1"
+EXTRACTOR_VERSION = "2026-12-12.3"
 
 
 class SyncLocked(RuntimeError):
@@ -126,7 +128,7 @@ def run(settings: Settings, trigger: str = "manual", full: bool = False, only: s
         for pid in sorted(ctx.changed_projects | unprofiled):
             _stage(ctx, f"profile:{pid}", lambda pid=pid: classify.profile_project(db, tax, pid, settings.overrides, root_of))
         _stage(ctx, "model_registry", lambda: classify.refresh_model_registry_all(db))
-        _stage(ctx, "theses.status", lambda: refresh_thesis_status(db))
+        _stage(ctx, "theses.status", lambda: refresh_thesis_status(db, None if force else ctx))
         _stage(ctx, "project_entities", lambda: refresh_project_entities(db))
         _stage(ctx, "relations", lambda: _relations(ctx))
         from . import signals as SG
@@ -246,14 +248,39 @@ def ingest_github(ctx: Ctx, r: dict, force: bool) -> None:
 
 
 # ========================================================================================= local workspace
+EMPTY_FOLDER_DAYS = 7     # a folder with no files for this long is a leftover, not a project being started
+
+
+def _excluded(name: str, patterns: list[str]) -> bool:
+    """workspace.exclude entries are folder names or shell-style patterns ("claude-cleanup-*")."""
+    low = name.lower()
+    return any(fnmatch.fnmatchcase(low, str(p).lower()) for p in patterns)
+
+
+def _empty_leftover(d: Path) -> bool:
+    """No file anywhere below (hidden folders skipped) and nothing changed for EMPTY_FOLDER_DAYS."""
+    try:
+        if time.time() - d.stat().st_mtime < EMPTY_FOLDER_DAYS * 86400:
+            return False
+        for n, (_, dirs, files) in enumerate(os.walk(d)):
+            dirs[:] = [x for x in dirs if not x.startswith(".")]
+            if files or n > 500:
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def discover_local(ctx: Ctx) -> list[dict]:
     s, db = ctx.settings, ctx.db
     roots = s.workspace_roots()
-    exclude = {e.lower() for e in s.get("workspace.exclude", []) or []}
+    exclude = list(s.get("workspace.exclude", []) or [])
     seen, out = set(), []
     for root in roots:
         for d in sorted(p for p in root.iterdir() if p.is_dir()):
-            if d.name.startswith(".") or d.name.lower() in exclude or d.resolve() in roots or (d / ".rtsignore").exists():
+            if d.name.startswith(".") or _excluded(d.name, exclude) or d.resolve() in roots or (d / ".rtsignore").exists():
+                continue
+            if _empty_leftover(d):
                 continue
             key = f"local:{root.name}/{d.name}"
             seen.add(key)
@@ -428,25 +455,83 @@ def sync_website(ctx: Ctx, site_dir: Path | None, force: bool) -> None:
 
 
 # ========================================================================================= global refreshes
-def refresh_thesis_status(db: DB) -> None:
-    """Per company, the newest thesis of each project is active; older ones are superseded (never deleted)."""
-    rows = db.all("""SELECT t.id, t.symbol, t.project_id, t.thesis_date, t.status, d.superseded, t.document_id, d.doc_type
+ROUND_DAYS = 2            # documents written within two days of the newest one belong to the same round of work
+VERSION_TOKEN = re.compile(r"(?:^|[/_\-. ])v(?:ersion)?[_-]?(\d{1,3})(?=$|[/_\-. ])", re.I)
+
+
+def _day(s) -> int:
+    try:
+        return dt.date.fromisoformat(str(s)[:10]).toordinal()
+    except (TypeError, ValueError):
+        return 0
+
+
+def _path_version(path: str | None) -> int:
+    return max([int(x) for x in VERSION_TOKEN.findall(path or "")] or [0])
+
+
+def _same_call(a, b) -> bool:
+    """Same stance and the same target (within 2%), or one of them states no target. Takes theses rows or _call() dicts."""
+    if a["stance"] != b["stance"]:
+        return False
+    ta, tb = (x["target_price"] if "target_price" in x.keys() else x.get("target") for x in (a, b))
+    return not ta or not tb or abs(ta / tb - 1) <= 0.02
+
+
+def _call(r) -> dict:
+    return {"id": r["id"], "rating": r["rating"], "stance": r["stance"], "target": r["target_price"], "path": r["path"],
+            "date": r["thesis_date"]}
+
+
+def refresh_thesis_status(db: DB, ctx: Ctx | None = None) -> list[dict]:
+    """One current call per company and project.
+
+    The current call comes from the newest round of documents (written within ROUND_DAYS of the newest one); within the
+    round a structured call (front matter, research page) beats text, then the highest version in the path, then one
+    with a target, then the latest date. Other documents of that round that state the same call (same stance, target
+    within 2% or none) stay active as further sources of it, unless their path carries an explicitly lower version than
+    another source (memo_v6 next to brief_v7: an older version of the same work). Everything else, including documents
+    an explicitly newer version replaces, is superseded: kept, never deleted.
+
+    The current call of every company and project is kept in meta 'current_calls'. With ctx, a change against it is
+    recorded (kind 'current_call') so the assistant reports it: the terminal never changes a call silently. Runs that
+    re-extract under new rules pass no ctx (a rule change is not research); the first run only sets the record."""
+    rows = db.all("""SELECT t.id, t.symbol, t.project_id, t.thesis_date, t.status, t.stance, t.rating, t.target_price, t.method,
+                            t.document_id, d.superseded, d.status AS doc_status, d.path
                      FROM theses t LEFT JOIN documents d ON d.id=t.document_id WHERE t.status IN ('active','superseded')""")
-    groups = {}
+    groups: dict = {}
     for r in rows:
         groups.setdefault((r["symbol"], r["project_id"]), []).append(r)
-    for _, items in groups.items():
-        live = [r for r in items if not r["superseded"] and db.scalar("SELECT status FROM documents WHERE id=?", (r["document_id"],)) == "active"]
-        live.sort(key=lambda r: (r["thesis_date"] or "", r["id"]), reverse=True)
-        keep = {live[0]["id"]} if live else set()
-        # a published note and the memo it came from are the same call: keep both active
+    rank = lambda r: (r["method"] == "structured", _path_version(r["path"]), bool(r["target_price"]), r["thesis_date"] or "", r["id"])
+    recorded = db.get_meta("current_calls")
+    known = loads(recorded, {}) if recorded else None
+    current, transitions = {}, []
+    for (symbol, pid), items in groups.items():
+        live = [r for r in items if not r["superseded"] and r["doc_status"] == "active"]
+        keep, top = set(), None
         if live:
-            top = live[0]
-            for r in live[1:]:
-                if r["thesis_date"] == top["thesis_date"] or r["doc_type"] != top["doc_type"]:
-                    keep.add(r["id"])
+            newest = max(_day(r["thesis_date"]) for r in live)
+            this_round = [r for r in live if _day(r["thesis_date"]) >= newest - ROUND_DAYS]
+            top = max(this_round, key=rank)
+            same = [r for r in this_round if r["id"] == top["id"] or _same_call(r, top)]
+            vmax = max(_path_version(r["path"]) for r in same)
+            keep = {r["id"] for r in same if r["id"] == top["id"] or not 0 < _path_version(r["path"]) < vmax}
         for r in items:
-            db.execute("UPDATE theses SET status=? WHERE id=?", ("active" if r["id"] in keep else "superseded", r["id"]))
+            st = "active" if r["id"] in keep else "superseded"
+            if st != r["status"]:
+                db.execute("UPDATE theses SET status=? WHERE id=?", (st, r["id"]))
+        if top is None:
+            continue
+        key = f"{symbol}|{pid}"
+        current[key] = _call(top)
+        prev = (known or {}).get(key)
+        if known is not None and (prev is None or not _same_call(top, prev)):
+            transitions.append({"symbol": symbol, "project_id": pid, "from": prev, "to": current[key]})
+    db.set_meta("current_calls", dumps(current))
+    if ctx is not None:
+        for t in transitions:
+            ctx.change("theses", t["project_id"], "current_call", t["to"]["path"] or "", t)
+    return transitions
 
 
 def refresh_project_entities(db: DB) -> None:

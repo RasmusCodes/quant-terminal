@@ -17,7 +17,7 @@ workspace:
   # Folders whose sub-folders are projects. Relative paths are resolved from the folder that holds this
   # repository, so the defaults cover the folder next to the terminal and the one above it.
   roots: [".", ".."]
-  exclude: []                   # sub-folder names to skip entirely
+  exclude: ["claude-cleanup-*"]   # sub-folder names or patterns to skip entirely (cleanup tools' leftovers)
   index_document_libraries: false   # folders that hold only third-party PDFs (e.g. broker research) are listed, not indexed
 
 sync:

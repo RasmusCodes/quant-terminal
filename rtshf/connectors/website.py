@@ -114,7 +114,8 @@ def _section_of(path: str) -> tuple[str, str]:
 def sitemap_urls(base: str, http: HttpClient) -> list[str]:
     r = http.get(base + "/sitemap.xml")
     if r.status_code != 200:
-        raise RuntimeError(f"sitemap {r.status_code}")
+        raise RuntimeError(f"sitemap {r.status_code}: {base}/sitemap.xml is not served (site offline or replaced, e.g. by a "
+                           "placeholder); published pages are kept as of the last successful crawl")
     return re.findall(r"<loc>([^<]+)</loc>", r.text)
 
 

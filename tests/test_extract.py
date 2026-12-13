@@ -72,6 +72,50 @@ def test_thesis_extraction():
     assert T.eligible("reports/memo/FTAI_Investment_Memo_2026-10-04.md", "memo")
 
 
+def test_thesis_capital_call_phrasings():
+    # (made-up companies and numbers; only the phrasings matter)
+    # a value followed by the call in brackets, with an explicit $0.00 bear case kept
+    v7 = ("# ACME model (v7)\n\n**Workbook:** `ACME_model_v7.xlsx` (21 tabs), "
+          "as of 2026-12-05. Price $25.30 (11/27 close).\n\n**Result:** probability-weighted value $18.40 per share (-27%, SELL) at "
+          "30/50/20: Bear $0.00, Base $13.75, Bull $57.10. v6 was $26.05 (HOLD).\n")
+    th = T.extract(v7, chunk_text(v7), "ACME model (v7)", "ACME", None)
+    assert th.rating == "SELL" and th.stance == "short" and th.target == 18.40 and th.spot == 25.30
+    assert th.scenarios == {"bear": 0.0, "base": 13.75, "bull": 57.10}
+    # "vs $26.05 in v6" compares with the previous version of the call; it is not the share price
+    readme = ("# acme-thesis\n\n**v7 (2026-12-05).** Revenue now follows the end market. Weighted value $18.40 (SELL; Bear $0.00 / "
+              "Base $13.75 / Bull\n$57.10) vs $26.05 in v6.\n")
+    th = T.extract(readme, chunk_text(readme), "acme-thesis", "ACME", None)
+    assert th.stance == "short" and th.target == 18.40 and th.spot is None
+    # a bare call in capitals opening a line
+    widg = ("# Widget Brands (WIDG) - investment thesis\n\n**LONG. Price target $52.20 against $41.50, +25.8%.** "
+            "Probability-weighted DCF, FY2030\nhorizon.\n")
+    th = T.extract(widg, chunk_text(widg), "WIDG thesis", "WIDG", None)
+    assert th.stance == "long" and th.target == 52.20 and th.spot == 41.50
+    # the same call on a one-page PDF, letter-spaced, with the value on the next line
+    pdf = ("[page 1]\nWidget Brands, Inc.\nNASDAQ: WIDG · Consumer staples · 28 November 2026\nL O N G\n$52.20 target · +25.8%\n"
+           "SHARE PRICE\n$41.50\nMARKET CAP\n$3.1bn\nT H E S I S\n")
+    th = T.extract(pdf, chunk_text(pdf), "WIDG Long", "WIDG", None)
+    assert th.stance == "long" and th.target == 52.20 and th.spot == 41.50
+    # table cells joined without a separator, as they come out of a Word file
+    docx = ("Acme Corp (NASDAQ: ACME)\nStock pitch. Price $25.30 is the 11/27/26 close ($26.10 on 11/30).\n"
+            "RecommendationHOLD\n12-month value (probability-weighted DCF)$26.05\nPrice, 11/27/26$25.30\n")
+    th = T.extract(docx, chunk_text(docx), "ACME pitch", "ACME", None)
+    assert th.rating == "HOLD" and th.stance == "neutral" and th.target == 26.05 and th.spot == 25.30
+    # a title line naming the ticker
+    brief = ("# Gadget Inc (GADG): BUY, price target $112.40 (+27%)\n\n**Investment committee | Brief | 1 December 2026**  \n"
+             "Price $88.30 at the 1-Dec close. Full case: investment memorandum, version 4 (valued at the 27-Nov close, $88.10).\n")
+    th = T.extract(brief, chunk_text(brief), "GADG brief", "GADG", None)
+    assert th.stance == "long" and th.target == 112.40 and th.spot == 88.30
+    assert T.extract(brief, chunk_text(brief), "GADG brief", "UBER", None) is None     # a line about another company
+    assert T.find_stance("| Widget Brands (WIDG) | BUY | $190 target |\n") is None     # table rows are not title lines
+    # capitals that are not a call
+    assert T.find_stance("Acme Corp (NASDAQ: ACME): SELL-side coverage is thin; $25.30.") is None
+    assert T.find_stance("LONG-TERM investors own most of the float. Price $25.30.") is None
+    assert T.find_stance("Pairs book\nLONG: AAPL at $190\nSHORT: MSFT at $400\n") is None
+    assert T.find_stance("Covered calls\nCall SELL 1x 4500 strike at $12.40 premium\n") is None
+    assert T.find_stance("Consensus rating BUY from 12 of 15 analysts; Street target $55.") is None
+
+
 def test_structured_thesis():
     call = {"rating": "short", "price": 167.03, "target": 120, "target_label": "Base-case value (DCF)", "weighted": 138,
             "scenarios": [{"label": "Bear", "value": 42, "prob": 30}, {"label": "Base", "value": 120, "prob": 50}, {"label": "Bull", "value": 328, "prob": 20}],
@@ -126,3 +170,18 @@ def test_front_matter_lines_preserved():
     p = parse_markdown("---\ntitle: X\nticker: NFLX\n---\n\n# Body\nline\n")
     assert p.meta["ticker"] == "NFLX" and p.title == "X"
     assert p.text.splitlines()[5] == "# Body"
+
+
+def test_model_outputs_take_the_base_case_column_and_skip_grid_corners():
+    from rtshf.extract import finmodels as M
+    rows = [["ACME valuation summary"], [None], ["Case", "Bear", "Base", "Bull"],      # made-up numbers
+            ["DCF value per share", 9.10, 24.60, 38.20], ["Probability", 0.25, 0.5, 0.25],
+            ["Price target", 27.30], ["Share price", 20.15], ["Upside", -0.548, 0.221, 0.896],
+            ["WACC \\ g", 0.02, 0.025, 0.03], [0.09, 25.1, 26.0, 27.3]]
+    info = M.analyse({"sheets": [{"name": "Summary", "rows": rows}]}, "ACME_Model.xlsx")
+    out = {o["key"]: o["value"] for o in info["outputs"]}
+    assert out["value_per_share"] == 24.60 and out["upside"] == 0.221       # the Base column, not the first (bear) number
+    assert (out["bear_value"], out["base_value"], out["bull_value"], out["price_target"]) == (9.1, 24.6, 38.2, 27.3)
+    assert "wacc" not in out                                                 # 0.02 is a growth-axis value of the grid
+    plain = M.analyse({"sheets": [{"name": "DCF", "rows": [["Implied share price", 12.5, 13.0], ["WACC", 0.104]]}]}, "m.xlsx")
+    assert {o["key"]: o["value"] for o in plain["outputs"]} == {"value_per_share": 12.5, "wacc": 0.104}

@@ -1,6 +1,58 @@
 from rtshf.db import DB
 from rtshf.ingest import refresh_superseded
-from rtshf.util import in_superseded_folder
+from rtshf.sync import refresh_thesis_status
+from rtshf.util import in_superseded_folder, superseded_by_version
+
+
+def test_explicit_newer_versions_replace_older_ones():
+    docs = [("v5/memo/ACME_Memo_v5.md", "memo"), ("v6/memo/ACME_Memo_v6.md", "memo"), ("v7/brief/ACME_Brief_v7.pdf", "memo"),
+            ("MODEL_REPORT_v6.md", "report"), ("MODEL_REPORT_v7.md", "report"), ("ACME_model_report_v6.docx", "report"),
+            ("V5_REPORT.md", "report"), ("README.md", "readme"),
+            ("pitch/ACME_pitch.docx", "memo"), ("pitch/drafts/ACME_pitch_draft1.pdf", "memo"), ("pitch/drafts/ACME_pitch_draft2.pdf", "memo"),
+            ("paper/drafts/results.md", "paper"), ("render/v6/Thesis.pdf", "memo"), ("render/Thesis.pdf", "memo")]
+    old = superseded_by_version(docs)
+    assert old == {"v5/memo/ACME_Memo_v5.md", "v6/memo/ACME_Memo_v6.md", "MODEL_REPORT_v6.md",
+                   "pitch/drafts/ACME_pitch_draft1.pdf", "pitch/drafts/ACME_pitch_draft2.pdf"}
+    # nothing without an explicit version or a finished document next to the drafts is guessed at
+    assert superseded_by_version([("v1/readme.md", "readme"), ("notes_v2.md", "doc"), ("drafts/paper.md", "paper"),
+                                  ("README.md", "readme")]) == set()
+
+
+def _thesis(db, fp, doc, stance, rating, target, date, method="text"):
+    return db.insert("theses", {"fingerprint": fp, "symbol": "ACME", "project_id": 1, "document_id": doc, "stance": stance,
+                                "rating": rating, "target_price": target, "thesis_date": date, "method": method, "status": "active"})
+
+
+def test_one_current_call_per_project_and_changes_are_reported(tmp_path):
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("sources", {"kind": "local", "key": "local:acme", "name": "acme"})
+    doc = lambda path, sup=0: db.insert("documents", {"source_id": sid, "project_id": 1, "path": path, "status": "active", "superseded": sup})
+    pitch = _thesis(db, "a", doc("pitch/ACME_pitch.docx"), "neutral", "HOLD", 26.05, "2026-11-30")
+    report = _thesis(db, "b", doc("MODEL_REPORT_v7.md"), "short", "SELL", 18.40, "2026-12-05")
+    readme = _thesis(db, "c", doc("README.md"), "short", "SELL", 18.40, "2026-12-04")
+    audit = _thesis(db, "d", doc("AUDIT_NOTES.md"), "short", "SELL", 15.00, "2026-12-05")
+    assert refresh_thesis_status(db) == []                 # the first run only records the current calls
+    st = {r["id"]: r["status"] for r in db.all("SELECT id, status FROM theses")}
+    assert st == {pitch: "superseded", report: "active", readme: "active", audit: "superseded"}
+    # a newer document with a different call moves the current call, and the move is reported
+    v8 = _thesis(db, "e", doc("MODEL_REPORT_v8.md"), "neutral", "HOLD", 23.70, "2026-12-20")
+    moves = refresh_thesis_status(db)
+    assert [(m["from"]["id"], m["to"]["id"]) for m in moves] == [(report, v8)]
+    assert db.scalar("SELECT COUNT(*) FROM theses WHERE status='active'") == 1
+    assert refresh_thesis_status(db) == []                 # nothing new: nothing reported again
+
+
+def test_an_older_version_stating_nearly_the_same_call_is_not_a_source_of_it(tmp_path):
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("sources", {"kind": "local", "key": "local:gadg", "name": "gadg"})
+    doc = lambda path: db.insert("documents", {"source_id": sid, "project_id": 1, "path": path, "status": "active", "superseded": 0})
+    memo6 = _thesis(db, "a", doc("GADG_Memo_v6.pdf"), "long", "BUY", 112.30, "2026-11-30")
+    brief7 = _thesis(db, "b", doc("GADG_Brief_v7.pdf"), "long", "BUY", 112.40, "2026-12-01")
+    page = _thesis(db, "c", doc("/research/gadget-memo/"), "long", "BUY", 112.40, "2026-12-01", method="structured")
+    notes = _thesis(db, "d", doc("notes/call.md"), "long", "BUY", 112.40, "2026-12-01")
+    refresh_thesis_status(db)
+    st = {r["id"]: r["status"] for r in db.all("SELECT id, status FROM theses")}
+    assert st == {memo6: "superseded", brief7: "active", page: "active", notes: "active"}   # no version number: kept
 
 
 def test_superseded_folder_rule():

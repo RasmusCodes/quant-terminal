@@ -27,6 +27,10 @@ TYPE_HINTS = [
     ("data", re.compile(r"(data|raw|inputs?|series|tracker)", re.I)),
 ]
 ASSUMPTION_SHEETS = re.compile(r"(assumption|input|driver|dial|parameter|setting)", re.I)
+# corner cell of a two-way sensitivity grid ("WACC \ g"): the numbers next to it are axis values, not the output
+GRID_CORNER = re.compile(r"\\|^\s*wacc\s*/\s*(?:g|tg|growth)\b|^\s*(?:g|tg|growth)\s*/\s*wacc\b", re.I)
+CASE_HEAD = re.compile(r"^\s*(bear|base|bull)(?:\s*case)?\s*$", re.I)
+CASE_LOOKBACK = 10           # rows above a label searched for its table's Bear | Base | Bull header
 
 
 def _num(v):
@@ -60,6 +64,20 @@ def valid(key: str, v: float | None) -> bool:
     return True
 
 
+def _base_column(rows: list, r_i: int, c_i: int) -> int | None:
+    """In a case table (a header row naming Bear, Base and/or Bull to the right of the label), the Base column: a row
+    such as 'DCF value per share | 14.2 | 37.8 | 57.2' states one value per case, and the first number is the bear case."""
+    for up in range(1, CASE_LOOKBACK + 1):
+        if r_i - up < 0:
+            break
+        hdr = rows[r_i - up]
+        heads = {(m.group(1).lower()): j for j in range(c_i + 1, min(len(hdr), c_i + 8))
+                 if isinstance(hdr[j], str) and (m := CASE_HEAD.match(hdr[j]))}
+        if "base" in heads and len(heads) >= 2:
+            return heads["base"]
+    return None
+
+
 def analyse(structure: dict, name: str) -> dict:
     sheets = structure.get("sheets", [])
     names = [s["name"] for s in sheets]
@@ -71,11 +89,14 @@ def analyse(structure: dict, name: str) -> dict:
     for s in sheets:
         for r_i, row in enumerate(s["rows"]):
             for c_i, cell in enumerate(row):
-                if not isinstance(cell, str) or len(cell) > 80:
+                if not isinstance(cell, str) or len(cell) > 80 or GRID_CORNER.search(cell):
                     continue
                 for key, rx in OUTPUT_LABELS:
                     if rx.search(cell):
-                        val = next((_num(v) for v in row[c_i + 1: c_i + 8] if valid(key, _num(v))), None)
+                        j = _base_column(s["rows"], r_i, c_i)
+                        val = _num(row[j]) if j is not None and j < len(row) and valid(key, _num(row[j])) else None
+                        if val is None:
+                            val = next((_num(v) for v in row[c_i + 1: c_i + 8] if valid(key, _num(v))), None)
                         if val is None and r_i + 1 < len(s["rows"]) and c_i < len(s["rows"][r_i + 1]):
                             below = _num(s["rows"][r_i + 1][c_i])
                             val = below if valid(key, below) else None

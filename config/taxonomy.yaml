@@ -166,7 +166,8 @@ categories:
         label: Recruiting & outreach
         terms: ["recruiting^3", "internship*^3", "summer analyst^3", "outreach^2", "cold email*^3", "cover letter*^3", "resume^2",
                 "CS:CV^2", "interview prep*^3", "job application*^3", "work authorization^3", "work authorisation^3", "networking^1",
-                "career^2", "visa^1", "alumni^1", "hedge fund recruiting^3"]
+                "career^2", "visa^1", "alumni^1", "hedge fund recruiting^3", "applicant*^2", "recruiter*^2", "superday*^3",
+                "resume screen^3", "interview*^1"]
 
   research_tools:
     label: Research tooling & publishing

@@ -18,7 +18,8 @@ PRUNE = {".git", ".venv", "venv", "env", ".env", "node_modules", "__pycache__", 
          ".idea", ".vscode", ".claude", "raw", "cache", "caches", ".cache", "tmp", "temp", "scratch", "wf_cache",
          "sellside", "sell-side", "filings", "tiles", "logs", ".trash", "private", "secrets", "credentials", "vendor",
          "third_party", "third-party", "external", "clone_check", ".preview", "htmlcov", ".tox", ".nox", "lib64",
-         ".github", "site-build", "_site", "site_build"}
+         ".github", "site-build", "_site", "site_build",
+         "staged"}         # copies being prepared for publication (website/staged/<change>/base|overlay|dist): not the source
 LOW_PRIORITY = {"data", "datasets", "dataset", "runs", "db", "database", "outputs_raw", "downloads"}
 SECRET_NAME = re.compile(r"(^\.env)|(\.pem$)|(\.key$)|(id_rsa)|(secret)|(credential)|(password)|(token)|(\.kdbx$)|(cookies?\.)", re.I)
 DOC_EXT = {".md", ".markdown", ".rst", ".txt", ".html", ".htm", ".pdf", ".ipynb", ".docx", ".pptx"}

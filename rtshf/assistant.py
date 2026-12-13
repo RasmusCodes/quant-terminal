@@ -22,17 +22,65 @@ DECAY_TERMS = re.compile(r"(decay\w*|flat since|stopped working|no longer (?:wor
                          r"did not survive|fails out-of-sample|failed out-of-sample)", re.I)
 
 
+ALERT_RULES = "2026-12-12.2"     # version of the rules below; the backlog is consolidated once when it changes
+CONN_PER_RUN = 8                  # new speculative-connection alerts per sync, strongest first
+CONN_MIN_SALIENCE = 0.2           # both projects must cover the company, not just name it in passing
+
+
 def _alert(db: DB, run_id: int, key: str, kind: str, basis: str, severity: str, title: str, detail: str,
-           evidence: list | None = None, subjects: dict | None = None) -> bool:
-    prev = db.one("SELECT id, status FROM alerts WHERE dedupe_key=?", (key,))
+           evidence: list | None = None, subjects: dict | None = None, reopen: bool = False) -> bool:
+    """Create or update the alert with this key. The user's status (seen/dismissed/resolved) is kept, except that with
+    reopen=True a resolved alert, or a seen one whose content changed, becomes new again. Dismissed stays dismissed."""
+    prev = db.one("SELECT id, status, detail FROM alerts WHERE dedupe_key=?", (key,))
     row = {"dedupe_key": key, "kind": kind, "basis": basis, "severity": severity, "title": title[:300], "detail": detail[:4000],
            "evidence": dumps(evidence or []), "subjects": dumps(subjects or {}), "updated_at": now_iso(), "run_id": run_id}
     if prev:
-        db.update("alerts", prev["id"], row)        # keep the user's status (seen/dismissed/resolved)
-        return False
+        again = reopen and (prev["status"] == "resolved" or (prev["status"] == "seen" and prev["detail"] != row["detail"]))
+        if again:
+            row["status"] = "new"
+        db.update("alerts", prev["id"], row)
+        return again
     row.update(created_at=now_iso(), status="new")
     db.insert("alerts", row)
     return True
+
+
+def _focus_symbols(db: DB) -> set[str]:
+    """Companies that matter for alerts: an active call, or a current holding."""
+    syms = {r[0] for r in db.all("SELECT DISTINCT symbol FROM theses WHERE status='active' AND symbol IS NOT NULL")}
+    return syms | {h["symbol"] for _, h in _holdings(db)}
+
+
+def _holdings(db: DB) -> list[tuple]:
+    out = []
+    for p in db.all("SELECT * FROM portfolios"):
+        hs = (loads(p["meta"], {}) or {}).get("holdings") or []
+        if not hs:              # open positions from the transactions (signed quantities; closed positions drop out)
+            hs = [{"symbol": r[0], "weight": None} for r in db.all(
+                "SELECT symbol FROM transactions WHERE portfolio_id=? AND symbol IS NOT NULL AND kind IN ('buy','sell') "
+                "GROUP BY symbol HAVING ABS(SUM(COALESCE(qty, 0))) > 1e-9", (p["id"],))]
+        out += [(p, h) for h in hs if h.get("symbol")]
+    return out
+
+
+def _covers(db: DB, pid: int, sym: str) -> float:
+    """How much of the project is about the company (project_entities salience, 0 when it is not mentioned)."""
+    return db.scalar("""SELECT pe.salience FROM project_entities pe JOIN entities e ON e.id=pe.entity_id
+                        WHERE pe.project_id=? AND e.key=?""", (pid, f"company:{sym}"), 0.0) or 0.0
+
+
+def _about(slug: str, sym: str, salience: float) -> bool:
+    """The project is plainly about the company: its name carries the ticker, or the company is its main subject."""
+    return sym.lower() in re.split(r"[-_.]", (slug or "").lower()) or salience >= 0.5
+
+
+def _worth_connecting(db: DB, a: int, b: int, sym: str, slugs: dict) -> bool:
+    """A connection is worth pointing out when both projects really cover the company (not a passing mention in one)
+    and they are not both plainly about it (then the link is already known, e.g. two folders of the same research)."""
+    sa, sb = _covers(db, a, sym), _covers(db, b, sym)
+    if min(sa, sb) < CONN_MIN_SALIENCE or a not in slugs or b not in slugs:
+        return False
+    return not (_about(slugs[a], sym, sa) and _about(slugs[b], sym, sb))
 
 
 def run(ctx) -> dict:
@@ -46,6 +94,10 @@ def run(ctx) -> dict:
             by_project[c["project_id"]].append(c)
     first_run = db.scalar("SELECT COUNT(*) FROM sync_runs WHERE status IN ('ok','partial') AND id < ?", (rid,), 0) == 0
     proj = {r["id"]: r for r in db.all("SELECT * FROM projects")}
+    if db.get_meta("alert_rules") != ALERT_RULES:
+        ctx.stats["alerts_consolidated"] = consolidate_backlog(db)     # resolved duplicates, not new alerts
+        db.set_meta("alert_rules", ALERT_RULES)
+    focus = _focus_symbols(db)
 
     # 1. new repositories / folders -------------------------------------------------------------
     for c in changes:
@@ -54,6 +106,8 @@ def run(ctx) -> dict:
         src = db.one("SELECT * FROM sources WHERE key=?", (c["source_key"],))
         if not src or not src["project_id"]:
             continue
+        if _joined_known_project(db, src):
+            continue                    # e.g. a private backup repository of a folder the terminal already knows
         p = proj.get(src["project_id"])
         related = _related(db, src["project_id"])
         detail = (f"{src['kind'].title()} source {src['name']} appeared and was indexed automatically "
@@ -77,34 +131,52 @@ def run(ctx) -> dict:
             continue
         paths = sorted({c["path"] for c in doc_changes if c["path"]})[:12]
         companies = _changed_companies(db, pid, paths)
-        # thesis impact: theses on these companies in this or other projects
+        # thesis impact: the current call on these companies in this or other projects. One open alert per changed
+        # project and call (several documents stating the same call count once); a later change updates it and, if it
+        # was already seen or resolved, brings it back as new.
+        calls: dict = {}
         for t in db.all(f"""SELECT t.*, p.slug, d.title AS doc_title, d.url, d.path FROM theses t
                             LEFT JOIN projects p ON p.id=t.project_id LEFT JOIN documents d ON d.id=t.document_id
                             WHERE t.status='active' AND t.symbol IN ({','.join('?' * len(companies)) or "''"})""", list(companies)):
-            terms = _terms_of_changes(db, pid, paths)
+            k = (t["project_id"], t["symbol"])
+            best = calls.get(k)
+            if best is None or (t["method"] == "structured", bool(t["target_price"]), t["id"]) > \
+                    (best["method"] == "structured", bool(best["target_price"]), best["id"]):
+                calls[k] = t
+        terms = _terms_of_changes(db, pid, paths) if calls else set()
+        for (tproj, sym), t in calls.items():
             affected = _affected_items(t, terms)
-            same = t["project_id"] == pid
-            title = (f"{p['name']} changed: {t['symbol']} thesis ({t['rating']}"
+            same = tproj == pid
+            title = (f"{p['name']} changed: {sym} call ({t['rating']}"
                      + (f", target ${t['target_price']:g}" if t["target_price"] else "") + f") may be affected")
-            detail = (f"{len(doc_changes)} change(s) in {p['name']} touch {t['symbol']} "
+            detail = (f"{len(doc_changes)} change(s) in {p['name']} touch {sym} "
                       f"({', '.join(paths[:5])}{'…' if len(paths) > 5 else ''}). "
-                      + ("The thesis lives in the same project." if same else f"The thesis is in {t['slug']}.")
+                      + ("The call is in the same project." if same else f"The call is in {t['slug']}.")
                       + (" Assumptions/arguments sharing terms with the changed content (speculative mapping): "
-                         + " | ".join(a[:160] for a in affected[:4]) if affected else " No thesis assumption shares terms with the change."))
-            counts["impact"] += _alert(db, rid, f"impact:{pid}:{t['id']}:{sha1(*paths)[:10]}", "impact", "actual_update",
+                         + " | ".join(a[:160] for a in affected[:4]) if affected else " No assumption of the call shares terms with the change."))
+            counts["impact"] += _alert(db, rid, f"impact:{pid}:{tproj}:{sym}", "impact", "actual_update",
                                        "warning" if affected else "notice", title, detail,
                                        [{"kind": "change", "project": p["slug"], "path": x} for x in paths[:8]] +
                                        [{"kind": "thesis", "id": t["id"], "url": t["url"], "path": t["path"]}],
-                                       {"project_id": pid, "thesis_id": t["id"], "symbol": t["symbol"]})
-        # speculative connections to other projects on the same companies
-        for sym in list(companies)[:6]:
-            others = db.all("""SELECT p.id, p.slug, p.name, p.category, pe.salience FROM project_entities pe
-                               JOIN projects p ON p.id=pe.project_id JOIN entities e ON e.id=pe.entity_id
-                               WHERE e.key=? AND pe.project_id != ? AND pe.salience >= 0.2 AND p.relevance='investment'
-                               ORDER BY pe.salience DESC LIMIT 4""", (f"company:{sym}", pid))
+                                       {"project_id": pid, "thesis_id": t["id"], "symbol": sym}, reopen=True)
+        # speculative connections to other projects, only on companies that carry a call or a holding and that both
+        # projects really cover, skipping pairs plainly about the same company; each pair of projects is pointed out
+        # once per company, and at most CONN_PER_RUN new ones per sync
+        for sym in [s for s in sorted(companies) if s in focus][:6]:
+            own = _covers(db, pid, sym)
+            if own < CONN_MIN_SALIENCE:
+                continue
+            others = [o for o in db.all("""SELECT p.id, p.slug, p.name, p.category, pe.salience FROM project_entities pe
+                                           JOIN projects p ON p.id=pe.project_id JOIN entities e ON e.id=pe.entity_id
+                                           WHERE e.key=? AND pe.project_id != ? AND pe.salience >= ? AND p.relevance='investment'
+                                           ORDER BY pe.salience DESC LIMIT 16""", (f"company:{sym}", pid, CONN_MIN_SALIENCE))
+                      if not (_about(p["slug"], sym, own) and _about(o["slug"], sym, o["salience"]))][:4]
             for o in others:
+                if counts["connection"] >= CONN_PER_RUN:
+                    break
+                a, b = sorted((pid, o["id"]))
                 counts["connection"] += _alert(
-                    db, rid, f"conn:{pid}:{o['id']}:{sym}:{dt.date.today().isoformat()[:7]}", "connection",
+                    db, rid, f"conn:{a}:{b}:{sym}", "connection",
                     "speculative_connection", "info",
                     f"{p['name']} and {o['name']} both cover {sym}",
                     f"New or changed material in {p['name']} mentions {sym}; {o['name']} ({o['category']}) also covers it "
@@ -156,6 +228,30 @@ def run(ctx) -> dict:
                                    "the old one is kept as superseded.",
                                    [{"kind": "document", "path": c["path"]}], {"symbol": d.get("symbol")})
 
+    # 4b. the current call of a project moved (a newer document or version, or the newest one was removed) --------
+    def _desc(x: dict) -> str:
+        return (f"{x.get('rating') or x.get('stance')}" + (f" ${x['target']:g}" if x.get("target") else "")
+                + f" ({x.get('path') or '?'}, {str(x.get('date') or '')[:10] or 'undated'})")
+    for c in changes:
+        if c["kind"] != "current_call" or first_run:
+            continue
+        d = loads(c["detail"], {}) or {}
+        new, old = d.get("to") or {}, d.get("from")
+        p = proj.get(c["project_id"])
+        pname = p["name"] if p else "?"
+        flipped = bool(old) and old.get("stance") != new.get("stance")
+        counts["thesis"] += _alert(
+            db, rid, f"call:{c['project_id']}:{d.get('symbol')}:{new.get('id')}", "thesis_changed", "actual_update",
+            "warning" if flipped else "notice",
+            f"{d.get('symbol')}: current call in {pname} is now {new.get('rating') or new.get('stance')}"
+            + (f" ${new['target']:g}" if new.get("target") else ""),
+            (f"Previous call: {_desc(old)}. " if old else "No earlier call on this company in this project. ")
+            + f"Now: {_desc(new)}. Taken from the newest document as written; nothing was edited, and the earlier "
+              "version stays in the history as superseded.",
+            [{"kind": "thesis", "id": new.get("id"), "path": new.get("path")}]
+            + ([{"kind": "thesis", "id": old.get("id"), "path": old.get("path")}] if old else []),
+            {"project_id": c["project_id"], "symbol": d.get("symbol"), "thesis_id": new.get("id")})
+
     # 5. strategy decay: metrics that fell, and decay statements in research -----------------------
     for c in changes:
         if c["kind"] != "experiment_metrics_changed":
@@ -204,6 +300,68 @@ def run(ctx) -> dict:
 
 
 # ----------------------------------------------------------------------------------------- helpers
+def _joined_known_project(db: DB, src) -> bool:
+    """The new source belongs to a project the terminal already knew through an older source."""
+    return bool(db.scalar("SELECT COUNT(*) FROM sources WHERE project_id=? AND id != ? AND COALESCE(first_seen, '') < ?",
+                          (src["project_id"], src["id"], src["first_seen"] or now_iso()), 0))
+
+
+def consolidate_backlog(db: DB) -> int:
+    """Apply the current alert rules to alerts raised under older ones; nothing is deleted.
+      - connection alerts: one per pair of projects and company (they used to repeat every month, once per direction),
+        only on companies with an active call or a holding, and only where both projects really cover the company
+        and are not both plainly about it;
+      - impact alerts: one per changed project and call (they used to repeat for every new set of changed files and for
+        every document stating the call);
+      - 'new project' alerts for a source that joined a project already known (e.g. a private backup repository);
+      - one notice for all signal tables awaiting activation instead of one per table.
+    The alert kept for a group takes the new key, so later syncs update it in place; the others are marked resolved.
+    Alerts the user already set (seen/dismissed/resolved) keep that status. Logged in audit_log."""
+    focus = _focus_symbols(db)
+    slugs = {r["id"]: r["slug"] for r in db.all("SELECT id, slug FROM projects")}
+    rows = db.all("SELECT id, dedupe_key, status, updated_at FROM alerts WHERE dedupe_key LIKE 'conn:%' OR dedupe_key LIKE 'impact:%' "
+                  "OR dedupe_key LIKE 'new:%' OR dedupe_key LIKE 'sys:signal:%'")
+    groups: dict = defaultdict(list)
+    close: list = []
+    for r in rows:
+        parts = r["dedupe_key"].split(":")
+        if parts[0] == "sys":
+            close.append(r)                             # replaced by the single 'sys:signals' notice
+        elif parts[0] == "conn" and len(parts) >= 4:
+            a, b = sorted((int(parts[1]), int(parts[2])))
+            sym = parts[3]
+            groups[f"conn:{a}:{b}:{sym}"].append(r)
+            if sym not in focus or not _worth_connecting(db, a, b, sym, slugs):
+                close.append(r)
+        elif parts[0] == "impact" and not (len(parts) == 4 and re.fullmatch(r"[0-9a-f]{10}", parts[3])):
+            continue                                    # already in the new form (impact:pid:project:SYMBOL)
+        elif parts[0] == "impact":                      # old form impact:pid:thesis_id:hash
+            t = db.one("SELECT project_id, symbol FROM theses WHERE id=?", (int(parts[2]),)) if parts[2].isdigit() else None
+            if t and t["symbol"]:
+                groups[f"impact:{parts[1]}:{t['project_id']}:{t['symbol']}"].append(r)
+            else:
+                close.append(r)
+        elif parts[0] == "new":
+            src = db.one("SELECT * FROM sources WHERE key=?", (r["dedupe_key"][len("new:"):],))
+            if src and src["project_id"] and _joined_known_project(db, src):
+                close.append(r)
+    renamed = 0
+    for key, items in groups.items():
+        items.sort(key=lambda r: (r["updated_at"] or "", r["id"]), reverse=True)
+        keep = items[0]
+        if keep["dedupe_key"] != key and not db.one("SELECT 1 FROM alerts WHERE dedupe_key=?", (key,)):
+            db.execute("UPDATE alerts SET dedupe_key=? WHERE id=?", (key, keep["id"]))
+            renamed += 1
+        close += items[1:]
+    ids = sorted({r["id"] for r in close if r["status"] in ("new", "seen")})
+    for i in range(0, len(ids), 400):
+        part = ids[i:i + 400]
+        db.execute(f"UPDATE alerts SET status='resolved', updated_at=? WHERE id IN ({','.join('?' * len(part))})", [now_iso()] + part)
+    db.audit("assistant", "alerts.consolidate", "alerts",
+             {"rules": ALERT_RULES, "resolved": len(ids), "kept_and_rekeyed": renamed, "groups": len(groups)})
+    return len(ids)
+
+
 def _related(db: DB, pid: int) -> list[dict]:
     out = []
     for r in db.all("""SELECT CASE WHEN src_id=? THEN dst_id ELSE src_id END AS other, weight, evidence FROM relations
@@ -256,19 +414,15 @@ def _gaps(db: DB, rid: int) -> int:
                                        AND pe.documents >= 2 AND p.relevance='investment'""")}
     thesis_syms = {r[0] for r in db.all("SELECT symbol FROM theses WHERE status='active'")}
     thesis_syms |= {r[0] for r in db.all("SELECT symbol FROM financial_models WHERE symbol IS NOT NULL")}
-    for p in db.all("SELECT * FROM portfolios"):
-        hs = (loads(p["meta"], {}) or {}).get("holdings") or []
-        if not hs:
-            hs = [{"symbol": r[0], "weight": None} for r in db.all("SELECT DISTINCT symbol FROM transactions WHERE portfolio_id=? AND symbol IS NOT NULL", (p["id"],))]
-        for h in hs:
-            sym = h["symbol"]
-            if sym in covered or sym in thesis_syms:
-                continue
-            w = h.get("weight")
-            n += _alert(db, rid, f"gap:holding:{p['key']}:{sym}", "gap", "gap", "notice" if (w or 0) >= 5 else "info",
-                        f"No research found on {sym} ({p['name']})",
-                        f"{sym} is held in {p['name']}" + (f" at {w:.1f}% weight" if w else "") + " but no project or thesis covers it.",
-                        [{"kind": "portfolio", "key": p["key"]}], {"symbol": sym, "portfolio": p["key"]})
+    for p, h in _holdings(db):
+        sym = h["symbol"]
+        if sym in covered or sym in thesis_syms:
+            continue
+        w = h.get("weight")
+        n += _alert(db, rid, f"gap:holding:{p['key']}:{sym}", "gap", "gap", "notice" if (w or 0) >= 5 else "info",
+                    f"No research found on {sym} ({p['name']})",
+                    f"{sym} is held in {p['name']}" + (f" at {w:.1f}% weight" if w else "") + " but no project or thesis covers it.",
+                    [{"kind": "portfolio", "key": p["key"]}], {"symbol": sym, "portfolio": p["key"]})
     for t in db.all("""SELECT t.symbol, MIN(t.id) id, p.name FROM theses t JOIN projects p ON p.id=t.project_id
                        WHERE t.status='active' AND t.target_price IS NOT NULL AND NOT EXISTS
                        (SELECT 1 FROM financial_models m WHERE m.symbol=t.symbol) GROUP BY t.symbol, p.name"""):
@@ -294,14 +448,43 @@ def _system(db: DB, rid: int, settings) -> int:
                             WHERE run_id IN ({','.join('?' * len(recent))}) GROUP BY source_key HAVING runs >= 2""", recent):
             n += _alert(db, rid, f"sys:err:{r['source_key']}", "integration", "system", "warning",
                         f"Repeated sync errors: {r['source_key']}", f"Failed in {r['runs']} of the last {len(recent)} runs. Last error: {r['msg']}",
-                        [], {"source": r["source_key"]})
-    for s in db.all("SELECT * FROM signal_sources WHERE status='proposed'"):
-        n += _alert(db, rid, f"sys:signal:{s['key']}", "integration", "system", "info", f"Signal table found, not activated: {s['path']}",
-                    f"A ticker + score table was detected (confidence {s['confidence']}); it is kept as a proposal because the "
-                    "mapping is uncertain. Activate it in Settings if it is a real signal.", [], {"signal_source": s["key"]})
+                        [], {"source": r["source_key"]}, reopen=True)
+        # errors that stopped: the warning closes by itself (and comes back as new if they return)
+        failing = {r[0] for r in db.all("SELECT DISTINCT source_key FROM sync_errors WHERE run_id=?", (rid,))}
+        for a in db.all("SELECT id, dedupe_key FROM alerts WHERE dedupe_key LIKE 'sys:err:%' AND status IN ('new','seen')"):
+            if a["dedupe_key"][len("sys:err:"):] not in failing:
+                db.execute("UPDATE alerts SET status='resolved', updated_at=?, detail=detail || ? WHERE id=?",
+                           (now_iso(), f" Resolved by itself: no error in sync #{rid}.", a["id"]))
+    n += _signal_proposals(db, rid)
     if not settings.is_public:
         n += _public_build(db, rid, settings)
     return n
+
+
+def _signal_proposals(db: DB, rid: int) -> int:
+    """One notice for all signal tables awaiting activation, updated in place. A table it did not list before makes it
+    new again (even if the earlier list was dismissed: that table is news); it closes by itself when none is left."""
+    proposed = db.all("""SELECT s.key, s.path, s.confidence, p.slug FROM signal_sources s LEFT JOIN projects p ON p.id=s.project_id
+                         WHERE s.status='proposed' ORDER BY p.slug, s.path""")
+    prev = db.one("SELECT id, status, subjects FROM alerts WHERE dedupe_key='sys:signals'")
+    if not proposed:
+        if prev and prev["status"] in ("new", "seen"):        # closes, and forgets the list: a table proposed again is news
+            db.execute("UPDATE alerts SET status='resolved', subjects='{}', updated_at=? WHERE id=?", (now_iso(), prev["id"]))
+        return 0
+    keys = [s["key"] for s in proposed]
+    listed = set((loads(prev["subjects"], {}) or {}).get("signal_sources") or []) if prev else set()
+    conf = lambda c: f"{c:.2f}" if isinstance(c, (int, float)) else "?"
+    shown = "; ".join(f"{s['slug'] or '?'}: {s['path']} ({conf(s['confidence'])})" for s in proposed[:15])
+    more = f"; and {len(proposed) - 15} more" if len(proposed) > 15 else ""
+    created = _alert(db, rid, "sys:signals", "integration", "system", "info",
+                     f"{len(proposed)} signal table{'s' if len(proposed) != 1 else ''} found, not activated",
+                     "Ticker + score tables were detected and kept as proposals because the mapping is uncertain "
+                     f"(detection confidence in brackets): {shown}{more}. Activate the real ones in Settings.",
+                     [], {"signal_sources": keys})
+    if prev and set(keys) - listed:
+        db.execute("UPDATE alerts SET status='new' WHERE id=?", (prev["id"],))
+        return 1
+    return int(created)
 
 
 def _public_build(db: DB, rid: int, settings) -> int:

@@ -15,28 +15,52 @@ from dataclasses import dataclass, field
 
 from . import common as C
 
-RATING = (r"(strong buy|buy|outperform|overweight|accumulate|long|hold|neutral|market[- ]perform|equal[- ]weight|watchlist|watch|"
+RATING = (r"(?P<r>strong buy|buy|outperform|overweight|accumulate|long|hold|neutral|market[- ]perform|equal[- ]weight|watchlist|watch|"
           r"underweight|underperform|reduce|sell|short|pair)")
+# the same ratings written in capitals, the way a one-page summary states a call ("LONG.", "(-28%, SELL)", "RecommendationHOLD")
+RATING_UC = (r"(?P<r>STRONG BUY|BUY|OUTPERFORM|OVERWEIGHT|ACCUMULATE|LONG|HOLD|NEUTRAL|MARKET[- ]PERFORM|EQUAL[- ]WEIGHT|WATCHLIST|"
+             r"WATCH|UNDERWEIGHT|UNDERPERFORM|REDUCE|SELL|SHORT|PAIR)(?![\w/-])")
 STANCE_MAP = {"strong buy": "long", "buy": "long", "outperform": "long", "overweight": "long", "accumulate": "long", "long": "long",
               "hold": "neutral", "neutral": "neutral", "market perform": "neutral", "equal weight": "neutral", "watchlist": "neutral",
               "watch": "neutral", "underweight": "short", "underperform": "short", "reduce": "short", "sell": "short",
               "short": "short", "pair": "relative_value"}
+PRICE = r"\$\s?(\d{1,5}(?:,\d{3})*(?:\.\d{1,2})?)"
+_VALUE_WORD = r"(?i:target|fair value|value|weighted)"
 STANCE_PATTERNS = [
     # a labelled call at the start of a line, after bold markers or in a table cell
     re.compile(r"(?:^|\n|\*\*|\|)\s*(?:the\s+)?(?:call|rating|recommendation|verdict|stance|position|our view)\s*\**\s*[:\-–—|]\s*\**\s*" + RATING + r"\b", re.I),
     # a first-person call
     re.compile(r"\b(?:we are|i am|i'm|we're|we recommend|i recommend|we rate|i rate|initiat\w+ (?:at|with)|reiterat\w+)\s+(?:a\s+|an\s+)?\**" + RATING + r"\b", re.I),
+    # a labelled call in capitals with no separator, as table cells come out of Word and PDF files ("RecommendationHOLD")
+    re.compile(r"(?:^|\n|\*\*|\|)[ \t]*(?i:(?:the\s+)?(?:call|rating|recommendation|verdict|stance|position))[ \t]*\**[ \t]*" + RATING_UC
+               + r"[ \t]*(?:\*\*|__)?[ \t]*(?=\n|$|[.,;:|(])"),
+    # a bare call in capitals opening a line, with a value on the same line ("**LONG. Price target $52.20 ...**") or the next
+    # line ("LONG" / "$52.20 target" on a one-page PDF)
+    re.compile(r"(?:^|\n)[ \t>#*_]*" + RATING_UC + r"(?:\*\*|__)?(?:[ \t]*[.,:;—–|·(][ \t]*(?:\*\*|__)?"
+               r"(?=[^\n]{0,80}?\$[ \t]?\d)(?=[^\n]{0,80}?" + _VALUE_WORD + r")"
+               r"|[ \t]*\n(?=[ \t]*[^\n]{0,40}?\$[ \t]?\d[^\n]{0,30}?" + _VALUE_WORD + r"))"),
+    # a value followed by the call in brackets ("value $18.40 per share (-27%, SELL)", "Weighted value $18.40 (SELL; ...")
+    re.compile(PRICE + r"(?:[ \t]*per share)?[ \t]*\((?:[^()\n]{0,24}?[,;][ \t]*)?" + RATING_UC + r"[ \t]*[,;)]"),
+    # a title line naming the ticker, then the call and a value ("# Acme Corp (ACME): BUY, price target $112.40 (+27%)");
+    # it counts only for the document's own company (find_stance checks the ticker when it knows the company)
+    re.compile(r"(?:^|\n)[ \t>#*_]*[^\n|]{0,80}?\((?P<tk>[A-Z]{1,5}(?:[.:][A-Z]{1,4})?)\)\**[ \t]*[:\-–—][ \t]*\**" + RATING_UC
+               + r"(?=[^\n]{0,80}?\$[ \t]?\d)"),
 ]
 NEGATION = re.compile(r"(\bnot\b|\bno\b|\bnothing\b|\bnever\b|\bneither\b|\bnor\b|isn't|aren't|without)\W+(?:\w+\W+){0,4}$", re.I)
-PRICE = r"\$\s?(\d{1,5}(?:,\d{3})*(?:\.\d{1,2})?)"
 TARGET = re.compile(r"(?:price target|target price|12[- ]month (?:price )?target|fair value|dcf value|intrinsic value|value per share|"
-                    r"base[- ]case value)\s*(?:of|is|at|:|=)?\s*(?:\w+\s){0,2}?" + PRICE, re.I)
-WEIGHTED = re.compile(r"(?:probability[- ]weighted|weighted)\s*(?:value|target|dcf)?\s*(?:of|is|at|:|=)?\s*" + PRICE
+                    r"base[- ]case value)\s*(?:of|is|at|:|=)?\s*(?:\w+\s){0,2}?" + PRICE
+                    + r"|" + PRICE + r"\s*(?:price\s+)?target\b", re.I)
+WEIGHTED = re.compile(r"(?:probability[- ]weighted|weighted)\s*(?:dcf\s+)?(?:value|target|dcf)?\s*\)?\s*(?:of|is|at|:|=)?\s*" + PRICE
                       + r"|" + PRICE + r"\s*(?:\(|\s)?(?:probability[- ])?weighted"
                       + r"|weighting[^$\n]{0,80}?(?:gives|is|=)\s*" + PRICE, re.I)
 SCEN = re.compile(r"\b(stress|bear|base|bull)(?:\s+case)?\s*(?:value|target)?\s*(?:of|is worth|is|worth|at|gives|:|=)?\s*(?:about\s+)?" + PRICE, re.I)
+ZERO_OK = {"bear", "stress"}                    # an explicit $0.00 downside case is a result (equity wiped out), not a missing value
 SPOT = re.compile(r"(?:vs\.?|versus|against|current(?:ly)? (?:share )?price(?: of)?|share price(?: of)?|closed? at|close of|"
                   r"trading at|priced at|(?:short|long|buy|sell|watchlist) at|no position at|price(?:,| of| on)?)\s*" + PRICE, re.I)
+# "vs $26.05 in v6", "against $95 previously": a comparison with an earlier version of the call, not the share price
+EARLIER = re.compile(r"\s*(?:\(\s*)?(?:(?:in|for|under|from|of)\s+)?(?:v\d+\b|(?:previous(?:ly)?|prior|earlier)\b"
+                     r"(?!\s+(?:close|day|session|trading))|last (?:version|model))", re.I)
+SPACED = re.compile(r"(?<![A-Za-z])(?:[A-Z] ){2,}[A-Z](?![A-Za-z])")       # "L O N G" in letter-spaced PDF headings
 HORIZON = re.compile(r"(\d{1,2})[- ]month|(\d)[- ]year", re.I)
 ARG_ROLES = {"thesis", "summary", "verdict", "findings"}
 OUTPUT_DIRS = {"reports", "report", "out", "output", "outputs", "memo", "memos", "deck", "paper", "summary", "writeup"}
@@ -78,6 +102,29 @@ def _price(s) -> float | None:
     return v if v and v > 0 else None
 
 
+def _scenario_value(name: str, s) -> float | None:
+    """A scenario value; zero only for a downside case that states it ("Bear $0.00")."""
+    v = _price(s)
+    if v is None and str(name).lower() in ZERO_OK and s is not None and str(s).strip() != "":
+        z = C.to_float(str(s).replace(",", "").replace("$", ""))
+        return 0.0 if z == 0 else None
+    return v
+
+
+def _unspace(text: str) -> str:
+    """Join letter-spaced capitals ("L O N G" -> "LONG"); line breaks are kept, so line numbers do not move."""
+    return SPACED.sub(lambda m: m.group(0).replace(" ", ""), text or "")
+
+
+def _spot(s: str) -> float | None:
+    """The first share price in s that is not a comparison with an earlier version of the call."""
+    for m in SPOT.finditer(s):
+        if EARLIER.match(s, m.end()):
+            continue
+        return _price(m.group(1))
+    return None
+
+
 def plausible(target: float | None, spot: float | None) -> tuple[float | None, float | None]:
     """Drop prices that cannot belong together (a $2 'spot' next to a $316 target is a different number)."""
     if target and spot and not (0.15 <= target / spot <= 6.0):
@@ -104,8 +151,8 @@ def eligible(rel: str, doc_type: str, title: str = "") -> bool:
     return False
 
 
-def find_stance(text: str, title: str = "") -> tuple[str, str, int] | None:
-    head = text[:3500]
+def find_stance(text: str, title: str = "", symbol: str | None = None) -> tuple[str, str, int] | None:
+    head = _unspace(text[:3500])
     best = None
     for rx in STANCE_PATTERNS:
         for m in rx.finditer(head):
@@ -113,7 +160,10 @@ def find_stance(text: str, title: str = "") -> tuple[str, str, int] | None:
             after = head[m.end(): m.end() + 2]
             if NEGATION.search(before) or after.startswith("/") or before.endswith("/"):
                 continue
-            rating = m.group(1).lower().replace("-", " ")
+            tk = m.groupdict().get("tk")
+            if tk and symbol and re.split(r"[.:]", tk)[-1] != symbol and re.split(r"[.:]", tk)[0] != symbol:
+                continue                     # a line about another company
+            rating = m.group("r").lower().replace("-", " ")
             if best is None or m.start() < best[2]:
                 best = (rating, STANCE_MAP.get(rating, "neutral"), m.start())
             break
@@ -149,8 +199,8 @@ def from_structured(call: dict, symbol: str, chunks: list, title: str = "") -> T
     th.target = weighted or base
     th.spot = _price(call.get("price"))
     for s in call.get("scenarios") or []:
-        if isinstance(s, dict) and s.get("label") and _price(s.get("value")):
-            th.scenarios[str(s["label"]).lower()] = _price(s["value"])
+        if isinstance(s, dict) and s.get("label") and _scenario_value(s["label"], s.get("value")) is not None:
+            th.scenarios[str(s["label"]).lower()] = _scenario_value(s["label"], s["value"])
             if s.get("prob") is not None:
                 th.extra.setdefault("probabilities", {})[str(s["label"]).lower()] = s["prob"]
     if base and weighted and "base" not in th.scenarios:
@@ -171,11 +221,12 @@ def from_structured(call: dict, symbol: str, chunks: list, title: str = "") -> T
 
 
 def extract(text: str, chunks: list, title: str, symbol_hint: str | None, dominant_symbol: str | None) -> Thesis | None:
-    st = find_stance(text, title)
+    text = _unspace(text)
+    symbol = symbol_hint or dominant_symbol
+    st = find_stance(text, title, symbol)
     if not st:
         return None
     rating, stance, pos = st
-    symbol = symbol_hint or dominant_symbol
     if not symbol:
         return None
     strip = lambda s: re.sub(r"(\*\*|__|`|(?<!\w)\*(?!\s))", "", s)      # markdown emphasis around numbers
@@ -191,22 +242,21 @@ def extract(text: str, chunks: list, title: str, symbol_hint: str | None, domina
             window, m = wide, m2
     if m:
         th.target = _price(next(g for g in m.groups() if g))
-        sp = SPOT.search(window[m.end(): m.end() + 160])
-        if sp:
-            th.spot = _price(sp.group(1))
+        th.spot = _spot(window[m.end(): m.end() + 160])
     for sm in SCEN.finditer(strip(text[:20000])):
-        name, val = sm.group(1).lower(), _price(sm.group(2))
-        if val and name not in th.scenarios:
+        name = sm.group(1).lower()
+        val = _scenario_value(name, sm.group(2))
+        if val is not None and name not in th.scenarios:
             th.scenarios[name] = val
-    if th.target is None and "base" in th.scenarios:
+    if th.target is None and th.scenarios.get("base"):
         th.target = th.scenarios["base"]
     ref = th.target or th.spot
     if ref and th.scenarios:                    # "$1.1bn" next to "bear" is not a per-share value
-        th.scenarios = {k: v for k, v in th.scenarios.items() if 0.15 <= v / ref <= 6}
+        th.scenarios = {k: v for k, v in th.scenarios.items() if (v == 0 and k in ZERO_OK) or 0.15 <= v / ref <= 6}
     if th.spot is None:
-        sp = SPOT.search(window)
-        if sp and (th.target is None or _price(sp.group(1)) != th.target):
-            th.spot = _price(sp.group(1))
+        sp = _spot(window)
+        if sp and (th.target is None or sp != th.target):
+            th.spot = sp
     th.target, th.spot = plausible(th.target, th.spot)
     h = HORIZON.search(window)
     th.horizon = (f"{h.group(1)}m" if h.group(1) else f"{int(h.group(2)) * 12}m") if h else ("12m" if th.target else None)

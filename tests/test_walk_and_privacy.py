@@ -28,13 +28,35 @@ def test_walk_rules(tmp_path):
     _touch(root / "private" / "ledger.md", "amounts")
     _touch(root / "skipme" / ".rtsignore", "")
     _touch(root / "skipme" / "notes.md", "nope")
+    _touch(root / "staged" / "new-brief" / "overlay" / "content" / "research" / "memo.md", "a copy being prepared")
     entries, stats = FW.walk(root)
     rels = {e.rel for e in entries}
     assert "README.md" in rels and "reports/REPORT.md" in rels and "out/memo.pdf" in rels and "src/model.py" in rels
     assert "data/book.csv" in rels
     for bad in (".env", "secrets/key.md", ".venv/lib/x.md", "data/raw/dump.md", "research/transcript_q2.txt",
-                "research/jereh_h1.pdf", "reports/dashboard.html", "engine/vendor_lib/README.md", "private/ledger.md", "skipme/notes.md"):
+                "research/jereh_h1.pdf", "reports/dashboard.html", "engine/vendor_lib/README.md", "private/ledger.md", "skipme/notes.md",
+                "staged/new-brief/overlay/content/research/memo.md"):
         assert bad not in rels, bad
+
+
+def test_workspace_leftovers_are_not_projects(tmp_path):
+    import os
+    import time
+    from rtshf.sync import _empty_leftover, _excluded
+    assert _excluded("claude-cleanup-20261125-234735", ["claude-cleanup-*"]) and _excluded("Scratch", ["scratch"])
+    assert not _excluded("acme-thesis", ["claude-cleanup-*", "scratch"])
+    old = time.time() - 30 * 86400
+    leftover = tmp_path / "v3" / "research" / "drafts"
+    leftover.mkdir(parents=True)
+    for d in (leftover, leftover.parent, leftover.parent.parent):
+        os.utime(d, (old, old))
+    assert _empty_leftover(tmp_path / "v3")
+    started = tmp_path / "new-project"           # empty but new: another session may be creating it right now
+    started.mkdir()
+    assert not _empty_leftover(started)
+    _touch(tmp_path / "v3" / "research" / "notes.md", "now it has content")
+    os.utime(tmp_path / "v3", (old, old))
+    assert not _empty_leftover(tmp_path / "v3")
 
 
 def test_github_slug():

@@ -17,7 +17,7 @@ from .extract import theses as T
 from .extract.common import section_role
 from .taxonomy import Taxonomy
 from .textproc import FORMATS, Parsed, chunk_text, parse_file
-from .util import dumps, file_sha1, in_superseded_folder, loads, log, now_iso, read_text, sha1
+from .util import dumps, file_sha1, in_superseded_folder, loads, log, now_iso, read_text, sha1, superseded_by_version
 
 TEXT_DOC_TYPES_WITH_THESES = {"published_research", "memo", "report", "readme", "deck", "note", "paper", "essay", "doc", "notebook"}
 
@@ -175,15 +175,22 @@ def purge_document_content(db: DB, doc_id: int) -> None:
 
 
 def refresh_superseded(db: DB) -> dict:
-    """Old versions (archive/, *_v1/, *_pre_fix/ folders) keep their history but stop counting as current evidence:
-    the document gets the flag and its experiments the status 'superseded'. Runs every sync, both directions."""
+    """Old versions (archive/, *_v1/, *_pre_fix/ folders; v5/ next to v7/; MEMO_v6 next to MEMO_v7; drafts/ next to the
+    finished document) keep their history but stop counting as current evidence: the document gets the flag and its
+    experiments the status 'superseded'. Runs every sync, both directions."""
     flipped = 0
-    for d in db.all("""SELECT d.id, d.path, d.superseded FROM documents d JOIN sources s ON s.id=d.source_id
+    by_source: dict = {}
+    for d in db.all("""SELECT d.id, d.source_id, d.path, d.doc_type, d.superseded FROM documents d JOIN sources s ON s.id=d.source_id
                        WHERE s.kind != 'website' AND d.status='active'"""):
-        want = int(in_superseded_folder(d["path"] or ""))
-        if want != (d["superseded"] or 0):
-            db.execute("UPDATE documents SET superseded=? WHERE id=?", (want, d["id"]))
-            flipped += 1
+        by_source.setdefault(d["source_id"], []).append(d)
+    for docs in by_source.values():
+        newer = superseded_by_version([(d["path"] or "", d["doc_type"]) for d in docs])
+        for d in docs:
+            path = d["path"] or ""
+            want = int(in_superseded_folder(path) or path.replace("\\", "/") in newer)
+            if want != (d["superseded"] or 0):
+                db.execute("UPDATE documents SET superseded=? WHERE id=?", (want, d["id"]))
+                flipped += 1
     old = "document_id IN (SELECT id FROM documents WHERE superseded=1)"
     n_old = db.scalar(f"SELECT COUNT(*) FROM experiments WHERE status='active' AND {old}", default=0)
     n_back = db.scalar(f"SELECT COUNT(*) FROM experiments WHERE status='superseded' AND NOT {old}", default=0)
@@ -436,7 +443,8 @@ def _ingest_doc(ctx: Ctx, source, project_id, root: Path, e: FileEntry, h: str, 
                "modified": modified, "last_seen": now_iso()}
         if prev:
             if prev["outputs"] != row["outputs"]:
-                row["previous_outputs"] = prev["outputs"]
+                if ctx.record:          # the same file read under new rules is not a model change: keep the real history
+                    row["previous_outputs"] = prev["outputs"]
                 ctx.change(source["key"], project_id, "model_outputs_changed", e.rel,
                            {"before": loads(prev["outputs"], []), "after": info["outputs"]})
             ctx.db.update("financial_models", prev["id"], row)

@@ -94,12 +94,13 @@ def profile_project(db: DB, tax: Taxonomy, project_id: int, overrides: dict, roo
     text_docs = [d for d in docs if d["doc_type"] not in ("result",)]
     last_activity = max([s["pushed_at"] or "" for s in sources] + [s["last_changed"] or "" for s in sources] +
                         [d["modified"] or "" for d in docs] + [""])
-    recent = _days_since(last_activity) is not None and _days_since(last_activity) <= 21
+    # "young" is the project's age, not its last activity: nightly backup pushes make every project look recently active
+    young = _age_days(db, project_id, proj, sources) <= 21
     if kind == "document_library":
         relevance, category = "reference", "reference"
     elif kind == "publication":
         relevance, category = "publication", "research_tools"
-    elif (kind == "empty" or not text_docs) and (recent or kind == "empty") and not any(len(d or "") > 25 for d in descs):
+    elif (kind == "empty" or not text_docs) and young and not any(len(d or "") > 25 for d in descs):
         # nothing written yet (often a project another session is creating right now): provisional, re-classified on change
         relevance = "pending"
         category = top_inv[0] if top_inv[1] > 0 else ("game_theory" if game > 0 else "unclassified")
@@ -109,7 +110,7 @@ def profile_project(db: DB, tax: Taxonomy, project_id: int, overrides: dict, roo
         relevance, category = "game_theory", "game_theory"
     elif top_inv[1] >= INVEST_MIN:
         relevance, category = "investment", top_inv[0]
-    elif recent and top_inv[1] >= 2.5 and len(text_docs) <= 3:
+    elif young and top_inv[1] >= 2.5 and len(text_docs) <= 3:
         # a young project with a real but thin signal: provisional until more is written
         relevance, category = "pending", top_inv[0]
     elif tools >= TOOLS_MIN or game >= GAME_MIN:
@@ -172,6 +173,8 @@ def profile_project(db: DB, tax: Taxonomy, project_id: int, overrides: dict, roo
         status = "published"            # known only from its published page (no repository or folder visible)
     if relevance == "pending" and status not in ("empty",):
         status = "in_progress"
+    if sources and all(s["status"] == "missing" for s in sources):
+        status = "removed"              # every folder and repository is gone: kept for history, hidden from the lists
     summary = _summary(page, page_text, descs, readme_text, db, project_id)
     vis = "public" if any(s["visibility"] == "public" for s in sources) or any(d["visibility"] == "public" for d in docs) else "private"
     repo = next((s for s in sources if s["kind"] == "github"), None)
@@ -343,6 +346,18 @@ def _kind(files, docs) -> str:
     if roles.get("code", 0) >= 3:
         return "code_project"
     return "research_folder"
+
+
+def _age_days(db: DB, project_id: int, proj, sources) -> float:
+    """Days since the earliest sign of the project: a repository's creation date, the oldest file in a local folder,
+    or the day the terminal first saw it."""
+    ages = [_days_since(s["created_at"]) for s in sources if s["kind"] == "github" and s["created_at"]]
+    oldest = db.scalar("""SELECT MIN(f.mtime) FROM file_index f JOIN sources s ON s.id=f.source_id
+                          WHERE s.project_id=? AND s.kind='local' AND f.status='active'""", (project_id,))
+    if oldest:
+        ages.append((dt.datetime.now(dt.timezone.utc).timestamp() - float(oldest)) / 86400)
+    ages.append(_days_since(proj["first_seen"]))
+    return max([a for a in ages if a is not None] or [0.0])
 
 
 def _days_since(ts: str | None) -> float | None:
