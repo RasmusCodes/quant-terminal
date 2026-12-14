@@ -495,7 +495,9 @@ def refresh_thesis_status(db: DB, ctx: Ctx | None = None) -> list[dict]:
 
     The current call of every company and project is kept in meta 'current_calls'. With ctx, a change against it is
     recorded (kind 'current_call') so the assistant reports it: the terminal never changes a call silently. Runs that
-    re-extract under new rules pass no ctx (a rule change is not research); the first run only sets the record."""
+    re-extract under new rules pass no ctx (a rule change is not research); the first run only sets the record. A call
+    that is no longer stated keeps its record, so the same call coming back after a gap (a page that could not be read,
+    a file briefly gone) is not news, and a different one is reported against the call before it."""
     rows = db.all("""SELECT t.id, t.symbol, t.project_id, t.thesis_date, t.status, t.stance, t.rating, t.target_price, t.method,
                             t.document_id, d.superseded, d.status AS doc_status, d.path
                      FROM theses t LEFT JOIN documents d ON d.id=t.document_id WHERE t.status IN ('active','superseded')""")
@@ -527,6 +529,8 @@ def refresh_thesis_status(db: DB, ctx: Ctx | None = None) -> list[dict]:
         prev = (known or {}).get(key)
         if known is not None and (prev is None or not _same_call(top, prev)):
             transitions.append({"symbol": symbol, "project_id": pid, "from": prev, "to": current[key]})
+    for key, prev in (known or {}).items():
+        current.setdefault(key, prev)           # no longer stated: keep the last call on record
     db.set_meta("current_calls", dumps(current))
     if ctx is not None:
         for t in transitions:

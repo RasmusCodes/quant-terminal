@@ -124,6 +124,24 @@ def test_one_result_in_two_files_is_one_alert_and_a_repeated_statement_is_not_ne
     assert A._said_before(db, later) and A._said_before(db, table) and not A._said_before(db, first)
 
 
+def test_a_current_call_alert_for_a_call_already_on_record_is_resolved(tmp_path):
+    db = DB(tmp_path / "t.db")
+    rid = _run(db, 0)
+    old = db.insert("theses", {"fingerprint": "o", "symbol": "ACME", "project_id": 2, "status": "active", "stance": "short",
+                               "target_price": 18.4, "first_seen": "2026-10-05T09:00:00+00:00"})   # on record since October
+    new = db.insert("theses", {"fingerprint": "n", "symbol": "WIDG", "project_id": 2, "status": "active", "stance": "long",
+                               "target_price": 52.2, "first_seen": "2026-12-14T16:07:00+00:00"})   # a call first seen now
+    for key, tid in ((f"call:2:ACME:{old}", old), (f"call:2:WIDG:{new}", new)):
+        db.insert("alerts", {"dedupe_key": key, "kind": "thesis_changed", "basis": "actual_update", "severity": "notice",
+                             "title": key, "detail": "No earlier call on this company in this project. Now: ...", "status": "new",
+                             "subjects": '{"project_id": 2, "thesis_id": %d}' % tid, "created_at": "2026-12-14T16:07:30+00:00",
+                             "updated_at": "2026-12-14T16:07:30+00:00", "run_id": rid})
+    assert A.consolidate_backlog(db) == 1
+    st = {r["dedupe_key"]: (r["status"], r["detail"]) for r in db.all("SELECT dedupe_key, status, detail FROM alerts")}
+    assert st[f"call:2:ACME:{old}"][0] == "resolved" and "already on record" in st[f"call:2:ACME:{old}"][1]
+    assert st[f"call:2:WIDG:{new}"][0] == "new"                            # a genuinely new call stays news
+
+
 def test_price_move_alert_is_one_per_call(tmp_path):
     db = DB(tmp_path / "t.db")
     rid = _run(db, 0)

@@ -42,6 +42,23 @@ def test_one_current_call_per_project_and_changes_are_reported(tmp_path):
     assert refresh_thesis_status(db) == []                 # nothing new: nothing reported again
 
 
+def test_a_call_that_comes_back_unchanged_after_a_gap_is_not_news(tmp_path):
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("sources", {"kind": "website", "key": "web:example.org", "name": "example.org"})
+    page = db.insert("documents", {"source_id": sid, "project_id": 1, "path": "/research/acme/", "status": "active", "superseded": 0})
+    sell = _thesis(db, "a", page, "short", "SELL", 18.40, "2026-10-04", method="structured")
+    refresh_thesis_status(db)                                              # first run: records SELL $18.40
+    db.execute("UPDATE theses SET status='removed' WHERE id=?", (sell,))  # the page could not be read: no call stated
+    assert refresh_thesis_status(db) == []
+    db.execute("UPDATE theses SET status='active' WHERE id=?", (sell,))   # read again: the same call
+    assert refresh_thesis_status(db) == []                                 # not reported as a new call
+    db.execute("UPDATE theses SET status='removed' WHERE id=?", (sell,))
+    refresh_thesis_status(db)
+    hold = _thesis(db, "b", page, "neutral", "HOLD", 21.00, "2026-12-01", method="structured")  # back with another call
+    moves = refresh_thesis_status(db)
+    assert [(m["from"]["id"], m["from"]["stance"], m["to"]["id"]) for m in moves] == [(sell, "short", hold)]
+
+
 def test_an_older_version_stating_nearly_the_same_call_is_not_a_source_of_it(tmp_path):
     db = DB(tmp_path / "t.db")
     sid = db.insert("sources", {"kind": "local", "key": "local:gadg", "name": "gadg"})

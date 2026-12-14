@@ -22,7 +22,7 @@ DECAY_TERMS = re.compile(r"(decay\w*|flat since|stopped working|no longer (?:wor
                          r"did not survive|fails out-of-sample|failed out-of-sample)", re.I)
 
 
-ALERT_RULES = "2026-12-13.2"     # version of the rules below; the backlog is consolidated once when it changes
+ALERT_RULES = "2026-12-14.1"     # version of the rules below; the backlog is consolidated once when it changes
 CONN_PER_RUN = 8                  # new speculative-connection alerts per sync, strongest first
 CONN_MIN_SALIENCE = 0.2           # both projects must cover the company, not just name it in passing
 
@@ -321,7 +321,10 @@ def consolidate_backlog(db: DB) -> int:
       - 'new project' alerts for a source that joined a project already known (e.g. a private backup repository);
       - one notice for all signal tables awaiting activation instead of one per table;
       - weaker-results alerts: one per project and drop (the same result written to a CSV and a report table counted
-        twice); decay statements: one per project and statement (the first alert on it stays).
+        twice); decay statements: one per project and statement (the first alert on it stays);
+      - 'current call' alerts that name no earlier call although the call was already on record (its thesis row is
+        more than a day older than the alert): the call went missing for a while (a page that could not be read) and
+        came back unchanged. The record used to forget a call that went missing, so its return looked like a new call.
     The alert kept for a group takes the new key, so later syncs update it in place; the others are marked resolved.
     Alerts the user already set (seen/dismissed/resolved) keep that status. Logged in audit_log."""
     focus = _focus_symbols(db)
@@ -381,9 +384,27 @@ def consolidate_backlog(db: DB) -> int:
     for i in range(0, len(ids), 400):
         part = ids[i:i + 400]
         db.execute(f"UPDATE alerts SET status='resolved', updated_at=? WHERE id IN ({','.join('?' * len(part))})", [now_iso()] + part)
+    restored = 0
+    for r in db.all("SELECT id, created_at, subjects FROM alerts WHERE dedupe_key LIKE 'call:%' AND status IN ('new','seen') "
+                    "AND detail LIKE 'No earlier call%'"):
+        tid = (loads(r["subjects"], {}) or {}).get("thesis_id")
+        first = db.scalar("SELECT first_seen FROM theses WHERE id=?", (tid,)) if tid else None
+        if first and _older_by_a_day(first, r["created_at"]):
+            db.execute("UPDATE alerts SET status='resolved', updated_at=?, detail=detail || ? WHERE id=?",
+                       (now_iso(), f" Resolved: this call was already on record (first seen {str(first)[:10]}); it went "
+                                   "missing for a while and came back unchanged, which is not a change.", r["id"]))
+            restored += 1
     db.audit("assistant", "alerts.consolidate", "alerts",
-             {"rules": ALERT_RULES, "resolved": len(ids), "kept_and_rekeyed": renamed, "groups": len(groups)})
-    return len(ids)
+             {"rules": ALERT_RULES, "resolved": len(ids) + restored, "restored_calls": restored, "kept_and_rekeyed": renamed,
+              "groups": len(groups)})
+    return len(ids) + restored
+
+
+def _older_by_a_day(a, b) -> bool:
+    try:
+        return dt.datetime.fromisoformat(str(a)[:19]) < dt.datetime.fromisoformat(str(b)[:19]) - dt.timedelta(days=1)
+    except ValueError:
+        return False
 
 
 DROP_RX = re.compile(r"(\w+) (-?[\d.]+(?:e[-+]?\d+)?) -> (-?[\d.]+(?:e[-+]?\d+)?)")
