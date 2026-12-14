@@ -55,20 +55,54 @@ def _money(s: str) -> float | None:
     return float(m.group(1).replace(",", "")) if m else None
 
 
+# Exchange names the key box writes after the tickers ("ACME NASDAQ"). Only names that are not also US tickers.
+EXCHANGES = {"NASDAQ", "NASDAQGS", "NASDAQGM", "NASDAQCM", "NYSE", "NYSEARCA", "NYSEAMERICAN", "AMEX", "OTC", "OTCQX",
+             "OTCQB", "OTCMKTS", "LSE", "TSX", "TSXV", "XETRA", "EURONEXT", "HKEX"}
+TICKER = re.compile(r"[A-Z][A-Z0-9.]{0,6}")
+
+
+def _doc_key(soup, project: bool):
+    """The key-data box of the newer page design (aside.doc-key): beside a note it holds the call, on a project page the
+    project summary, whose stamp is the status (Live / Done) and not a rating."""
+    box = soup.select_one("aside.doc-key")
+    if box is None or (box.get("aria-label") or "").lower().startswith("project") != project:
+        return None
+    return box
+
+
+def _dl_pairs(el) -> list[tuple[str, str]]:
+    out = []
+    for div in el.select("dl > div"):
+        dt_, dd = div.find("dt"), div.find("dd")
+        if dt_ and dd:
+            out.append((dt_.get_text(" ", strip=True), dd.get_text(" ", strip=True)))
+    return out
+
+
 def parse_sheet_call(soup) -> dict:
-    """The summary sheet of a published research page: rating pill, price, base/weighted values, scenarios."""
+    """The summary of a published research page: rating, price, base/weighted values, scenarios.
+
+    Two page designs: the tear sheet (section.sheet with a rating pill) and the key box (aside.doc-key with a rating
+    stamp). Both carry the same facts as <dl><div><dt/><dd/></div></dl> and the same scenario labels."""
     sheet = soup.select_one("section.sheet")
-    if not sheet:
-        return {}
+    if sheet is not None:
+        pill = sheet.select_one(".sheet__head .pill")
+        mod = next((c.split("--", 1)[1] for c in sheet.get("class", []) if c.startswith("sheet--")), "")
+        divs = sheet.select(".sheet__facts > div")
+    else:
+        sheet = _doc_key(soup, project=False)
+        if sheet is None:
+            return {}
+        pill = sheet.select_one(".doc-key__stamp")
+        mod = next((c.split("--", 1)[1] for c in (pill.get("class", []) if pill else []) if c.startswith("doc-key__stamp--")), "")
+        divs = sheet.select("dl > div")
     call: dict = {}
-    pill = sheet.select_one(".sheet__head .pill")
     label = pill.get_text(" ", strip=True) if pill else ""
-    mod = next((c.split("--", 1)[1] for c in sheet.get("class", []) if c.startswith("sheet--")), "")
     low = label.lower()
     call["rating_label"] = label or None
     call["rating"] = low if low in ("buy", "sell", "short", "long", "hold", "neutral", "watch", "watchlist") else \
         ("pair" if "+" in label else (mod if mod in ("short", "long") else ("watch" if "watch" in low else None)))
-    for div in sheet.select(".sheet__facts > div"):
+    for div in divs:
         dt_, dd = div.find("dt"), div.find("dd")
         if not dt_ or not dd:
             continue
@@ -119,6 +153,22 @@ def sitemap_urls(base: str, http: HttpClient) -> list[str]:
     return re.findall(r"<loc>([^<]+)</loc>", r.text)
 
 
+def _doc_title(soup) -> str:
+    """<title> without the site-name suffix ("About · A. Writer"), for pages without a title heading."""
+    t = soup.title.get_text(strip=True) if soup.title else ""
+    site = soup.select_one('meta[property="og:site_name"]')
+    suffix = " · " + (site.get("content") or "").strip() if site else ""
+    return t[: -len(suffix)].strip() if suffix.strip(" ·") and t.endswith(suffix) else t
+
+
+def _band_kind(soup) -> str:
+    """The newer design's top band reads "<author>, equity research: investment memo"; the kind follows the colon."""
+    span = soup.select_one(".doc-band__inner > span")
+    s = span.get_text(" ", strip=True) if span else ""
+    k = s.split(":", 1)[1].strip() if ":" in s else ""
+    return k[:1].upper() + k[1:]
+
+
 def parse_live_page(url: str, html: str) -> WebPage:
     from bs4 import BeautifulSoup
 
@@ -131,21 +181,33 @@ def parse_live_page(url: str, html: str) -> WebPage:
         el = soup.select_one(sel)
         return el.get_text(" ", strip=True) if el else ""
 
-    page.title = txt(".post__title") or (soup.title.get_text(strip=True) if soup.title else "")
-    page.subtitle = txt(".post__sub")
-    page.kind = txt(".kicker__kind")
+    key, proj = _doc_key(soup, project=False), _doc_key(soup, project=True)
+    page.title = txt(".post__title") or txt(".doc-head h1") or _doc_title(soup)
+    page.subtitle = txt(".post__sub") or txt(".doc-sub")
+    page.kind = txt(".kicker__kind") or _band_kind(soup)
     t = soup.select_one("time[datetime]")
     page.date = parse_date(t["datetime"]) if t else None
-    page.tags = sorted({a.get_text(strip=True) for a in soup.select("a.tag") if a.get_text(strip=True)})
+    page.tags = sorted({a.get_text(strip=True) for a in soup.select("a.tag, .doc-tags a") if a.get_text(strip=True)})
     tick = txt(".sheet__ticker")
-    page.tickers = [t for t in re.split(r"[\s,·/]+", tick) if re.fullmatch(r"[A-Z][A-Z0-9.]{0,6}", t)] if tick else []
+    if not tick and key is not None:
+        first = key.select_one(".doc-key__rating > span:not(.doc-key__stamp)")
+        tick = first.get_text(" ", strip=True) if first else ""
+    if not tick:          # a note without a key box names its companies in the byline: "Covers ACME, WIDG"
+        tick = next((s.get_text(" ", strip=True)[len("Covers "):] for s in soup.select(".doc-by span")
+                     if s.get_text(" ", strip=True).startswith("Covers ")), "")
+    page.tickers = [t for t in re.split(r"[\s,·/]+", tick) if TICKER.fullmatch(t) and t not in EXCHANGES] if tick else []
     page.ticker = page.tickers[0] if len(page.tickers) == 1 else None
     page.call = parse_sheet_call(soup)
-    page.company = txt(".sheet__company") or None
-    page.status = txt(".pstatus") or None
-    page.stack = [s.get_text(strip=True) for s in soup.select(".stack li, .stack span") if s.get_text(strip=True)][:20]
+    page.company = txt(".sheet__company") or (next((v for k, v in _dl_pairs(key) if k.lower() == "company"), "")
+                                              if key is not None else "") or None
+    stamp = proj.select_one(".doc-key__stamp") if proj is not None else None
+    page.status = txt(".pstatus") or (stamp.get_text(" ", strip=True) if stamp else "") or None
+    stack_sel = ".doc-key__stack li" if proj is not None else ".stack li, .stack span"
+    page.stack = [s.get_text(strip=True) for s in soup.select(stack_sel) if s.get_text(strip=True)][:20]
     facts = soup.select_one(".sheet__facts")
-    if facts:
+    if facts is None and (key is not None or proj is not None):
+        page.facts = [(k, v) for k, v in _dl_pairs(key if key is not None else proj) if k.lower() != "company"]
+    elif facts:
         dts = facts.find_all("dt")
         if dts:
             for dt_ in dts:
@@ -158,12 +220,12 @@ def parse_live_page(url: str, html: str) -> WebPage:
                     page.facts.append((parts[0], " ".join(parts[1:])))
                 elif parts and parts[0]:
                     page.facts.append(("", parts[0]))
-    for a in soup.select(".sheet__files a, .post__body a, .prose a"):
+    for a in soup.select(".sheet__files a, .doc-key__links a, .post__body a, .prose a"):
         href = a.get("href") or ""
         if href.startswith("http") and "github.com" in href:
             page.links.append(href.split("#")[0])
     page.links = sorted(set(page.links))
-    body = soup.select_one(".post__body") or soup.select_one("main") or soup.body
+    body = soup.select_one(".post__body") or soup.select_one("article.doc .prose") or soup.select_one("main") or soup.body
     parsed = parse_html(str(body)) if body else parse_html(html)
     head = "\n".join(x for x in [f"# {page.title}", page.subtitle,
                                  "\n".join(f"- {k}: {v}" for k, v in page.facts)] if x)
