@@ -537,19 +537,40 @@ def _system(db: DB, rid: int, settings) -> int:
     recent = [r[0] for r in db.all("SELECT id FROM sync_runs ORDER BY id DESC LIMIT 3")]
     if recent:
         for r in db.all(f"""SELECT source_key, COUNT(DISTINCT run_id) runs, MAX(message) msg FROM sync_errors
-                            WHERE run_id IN ({','.join('?' * len(recent))}) GROUP BY source_key HAVING runs >= 2""", recent):
+                            WHERE run_id IN ({','.join('?' * len(recent))}) AND stage != 'parse'
+                            GROUP BY source_key HAVING runs >= 2""", recent):
             n += _alert(db, rid, f"sys:err:{r['source_key']}", "integration", "system", "warning",
                         f"Repeated sync errors: {r['source_key']}", f"Failed in {r['runs']} of the last {len(recent)} runs. Last error: {r['msg']}",
                         [], {"source": r["source_key"]}, reopen=True)
         # errors that stopped: the warning closes by itself (and comes back as new if they return)
-        failing = {r[0] for r in db.all("SELECT DISTINCT source_key FROM sync_errors WHERE run_id=?", (rid,))}
+        failing = {r[0] for r in db.all("SELECT DISTINCT source_key FROM sync_errors WHERE run_id=? AND stage != 'parse'", (rid,))}
         for a in db.all("SELECT id, dedupe_key FROM alerts WHERE dedupe_key LIKE 'sys:err:%' AND status IN ('new','seen')"):
             if a["dedupe_key"][len("sys:err:"):] not in failing:
                 db.execute("UPDATE alerts SET status='resolved', updated_at=?, detail=detail || ? WHERE id=?",
                            (now_iso(), f" Resolved by itself: no error in sync #{rid}.", a["id"]))
+    n += _unreadable_calls(db, rid)
     n += _signal_proposals(db, rid)
     if not settings.is_public:
         n += _public_build(db, rid, settings)
+    return n
+
+
+def _unreadable_calls(db: DB, rid: int) -> int:
+    """Calls still on the site that the terminal can no longer read (sync.check_calls_readable logs them as 'parse'
+    errors). Raised at once, not after repeated runs: every call on those pages drops out of the public terminal.
+    Closes by itself when a sync has no such error."""
+    n = 0
+    unreadable = {r["source_key"]: r["message"] for r in
+                  db.all("SELECT source_key, message FROM sync_errors WHERE run_id=? AND stage='parse'", (rid,))}
+    for src, msg in unreadable.items():
+        n += _alert(db, rid, f"sys:parse:{src}", "integration", "system", "warning",
+                    f"Calls on {src.split(':', 1)[-1]} can no longer be read",
+                    msg + " Until then the public terminal shows these pages without their calls; the private terminal "
+                          "keeps them from the site's local source.", [], {"source": src}, reopen=True)
+    for a in db.all("SELECT id, dedupe_key FROM alerts WHERE dedupe_key LIKE 'sys:parse:%' AND status IN ('new','seen')"):
+        if a["dedupe_key"][len("sys:parse:"):] not in unreadable:
+            db.execute("UPDATE alerts SET status='resolved', updated_at=?, detail=detail || ? WHERE id=?",
+                       (now_iso(), f" Resolved by itself: no unreadable call in sync #{rid}.", a["id"]))
     return n
 
 

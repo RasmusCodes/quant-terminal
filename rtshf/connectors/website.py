@@ -44,6 +44,7 @@ class WebPage:
     category: str | None = None
     tickers: list[str] = field(default_factory=list)
     call: dict = field(default_factory=dict)   # structured call: rating, price, target, weighted, scenarios, ...
+    visible_text: str = ""                     # the live page's whole text, for the readability check (not stored)
 
 
 CALL_KEYS = ("rating", "rating_label", "conviction", "horizon", "currency", "price", "price_date", "target", "target_label",
@@ -176,6 +177,7 @@ def parse_live_page(url: str, html: str) -> WebPage:
     section, slug = _section_of(path)
     soup = BeautifulSoup(html, "html.parser")
     page = WebPage(url=url, path=path, section=section, slug=slug)
+    page.visible_text = (soup.select_one("main") or soup.body or soup).get_text(" ", strip=True)
 
     def txt(sel):
         el = soup.select_one(sel)
@@ -232,6 +234,45 @@ def parse_live_page(url: str, html: str) -> WebPage:
     page.text = clean_ws(head + "\n\n" + parsed.text)
     page.content_hash = sha1(page.text)
     return page
+
+
+MONEY = re.compile(r"\$\s?([\d,]+(?:\.\d+)?)")
+
+
+def unreadable_calls(expected: dict, live: list[WebPage]) -> tuple[list[str], dict]:
+    """Published research pages whose call the parser read before and no longer reads (no call at all, or a rating
+    without the figures it had) while the call is still on the page: its target or weighted value, or for a call
+    without figures its rating label, still appears in the page's text. That is a page design the parser does not
+    know. A call taken off its page is a change of the call, not of the design, and is not flagged.
+
+    `expected` is what the last crawl read ({path: {"label", "values"}}). Returns the unreadable paths and what to expect
+    next time: every call read now, plus the unreadable ones until they read again or leave the site."""
+    by_path = {p.path: p for p in live}
+    lost, keep = [], {}
+    for path, exp in expected.items():
+        p = by_path.get(path)
+        if p is None or _reads(exp, p.call):
+            continue
+        if _on_page(exp, p.visible_text):
+            lost.append(path)
+            keep[path] = exp
+    for p in live:
+        if p.section == "research" and p.call and p.path not in keep:
+            keep[p.path] = {"label": p.call.get("rating_label") or p.call.get("rating"),
+                            "values": [float(v) for v in (p.call.get("target"), p.call.get("weighted")) if v]}
+    return sorted(lost), keep
+
+
+def _reads(exp: dict, call: dict) -> bool:
+    return bool(call) and (not exp.get("values") or bool(call.get("target") or call.get("weighted")))
+
+
+def _on_page(exp: dict, text: str) -> bool:
+    if exp.get("values"):
+        found = [float(m.replace(",", "")) for m in MONEY.findall(text or "") if m.replace(",", "").replace(".", "", 1).isdigit()]
+        return any(abs(v - f) < 0.005 for v in exp["values"] for f in found)
+    label = str(exp.get("label") or "").strip().lower()
+    return bool(label) and label in (text or "").lower()
 
 
 def crawl(base: str, http: HttpClient, previous_hashes: dict[str, str] | None = None) -> tuple[list[WebPage], list[str]]:

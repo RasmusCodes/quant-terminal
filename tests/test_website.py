@@ -1,6 +1,11 @@
+import re
+
 from bs4 import BeautifulSoup
 
-from rtshf.connectors.website import parse_live_page, parse_sheet_call
+from rtshf.connectors.website import parse_live_page, parse_sheet_call, unreadable_calls
+from rtshf.db import DB
+from rtshf.ingest import Ctx
+from rtshf.sync import check_calls_readable
 
 SHEET = """<html><body><article><header><h1 class="post__title">Wynn</h1></header>
 <section class="sheet sheet--neutral"><div class="sheet__head"><div class="sheet__id"><span class="sheet__ticker">WYNN</span>
@@ -72,6 +77,41 @@ def test_key_box_on_a_project_page_is_a_status_not_a_call():
     assert page.call == {} and page.tickers == [] and page.kind == "" and page.status == "Live"
     assert page.title == "Widget lab" and page.facts == [("Tests", "12 Python")] and page.stack == ["Python"]
     assert page.links == ["https://github.com/example/widget-lab"]
+
+
+def test_a_call_the_parser_stops_reading_is_flagged_until_it_reads_again():
+    url = "https://example.org/research/acme/"
+    good = parse_live_page(url, KEYBOX)
+    lost, seen = unreadable_calls({}, [good])                   # the first crawl only records what it read
+    assert lost == [] and seen == {"/research/acme/": {"label": "Short", "values": [40.0, 45.0]}}
+    # the same note in a page design the parser does not know: the call is still on the page but reads as none
+    unknown = parse_live_page(url, KEYBOX.replace('class="doc-key"', 'class="keyfacts"').replace("doc-key__", "keyfacts__"))
+    assert unknown.call == {}
+    lost, nxt = unreadable_calls(seen, [unknown])
+    assert lost == ["/research/acme/"] and nxt == seen            # still expected: flagged on every run until fixed
+    assert unreadable_calls(nxt, [unknown])[0] == ["/research/acme/"]
+    # the rating still reads but its figures do not
+    partial = parse_live_page(url, KEYBOX.replace("<dl>", "<ul>").replace("</dl>", "</ul>"))
+    assert partial.call.get("rating") == "short" and not partial.call.get("target")
+    assert unreadable_calls(seen, [partial])[0] == ["/research/acme/"]
+    assert unreadable_calls(nxt, [good]) == ([], seen)             # reads again: nothing flagged
+    # the author takes the call off the page, or the page leaves the site: a change of the call, not of the design
+    no_call = parse_live_page(url, re.sub(r"<aside.*?</aside>", "", KEYBOX, flags=re.S))
+    assert unreadable_calls(seen, [no_call]) == ([], {})
+    assert unreadable_calls(seen, []) == ([], {})
+
+
+def test_the_website_sync_logs_unreadable_calls(tmp_path):
+    db = DB(tmp_path / "t.db")
+    rid = db.insert("sync_runs", {"started_at": "2026-12-14T00:00:00+00:00", "mode": "public", "trigger": "test", "status": "running"})
+    ctx = Ctx(db=db, settings=None, tax=None, linker=None, run_id=rid)
+    url = "https://example.org/research/acme/"
+    assert check_calls_readable(ctx, "web:example.org", [parse_live_page(url, KEYBOX)]) == []
+    broken = parse_live_page(url, KEYBOX.replace('class="doc-key"', 'class="keyfacts"'))
+    assert check_calls_readable(ctx, "web:example.org", [broken]) == ["/research/acme/"]
+    e = db.one("SELECT * FROM sync_errors")
+    assert e["stage"] == "parse" and e["source_key"] == "web:example.org" and "/research/acme/" in e["message"]
+    assert ctx.stats["errors"] == 1                                # the run is reported 'partial', not 'ok'
 
 
 def test_title_without_heading_drops_the_site_name():

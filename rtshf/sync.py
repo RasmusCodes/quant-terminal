@@ -345,6 +345,21 @@ def ingest_local(ctx: Ctx, d: dict, force: bool, site_dir: Path | None) -> None:
 
 
 # ========================================================================================= website
+def check_calls_readable(ctx: Ctx, key: str, live: list) -> list[str]:
+    """Calls the parser read on the site before and can no longer read, although they are still on their pages: the
+    page design changed under the parser (as on 2026-12-13, when every call dropped out of the public terminal while
+    its builds reported ok). Logged as a 'parse' error, which the assistant turns into an alert at once; it closes by
+    itself when the calls read again. What to expect is kept in meta per site."""
+    mkey = f"web_calls:{key}"
+    lost, keep = WEB.unreadable_calls(loads(ctx.db.get_meta(mkey), {}) or {}, live)
+    ctx.db.set_meta(mkey, dumps(keep))
+    if lost:
+        ctx.error(key, "parse", f"{len(lost)} published research page(s) still show a call that the terminal can no longer "
+                  f"read: {', '.join(lost[:6])}{'…' if len(lost) > 6 else ''}. The page design has probably changed; "
+                  "rtshf/connectors/website.py needs to learn it.")
+    return lost
+
+
 def sync_website(ctx: Ctx, site_dir: Path | None, force: bool) -> None:
     s, db = ctx.settings, ctx.db
     base = s.website_url
@@ -356,6 +371,7 @@ def sync_website(ctx: Ctx, site_dir: Path | None, force: bool) -> None:
     live, errors = WEB.crawl(base, ctx.http)
     for e in errors:
         ctx.error(key, "crawl", e)
+    check_calls_readable(ctx, key, live)
     live_by_path = {p.path: p for p in live}
     pages = list(live)
     if site_dir and not s.is_public:

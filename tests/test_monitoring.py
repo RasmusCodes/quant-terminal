@@ -33,6 +33,22 @@ def _run(db, n):
     return db.insert("sync_runs", {"started_at": f"2026-12-1{n}T00:00:00+00:00", "mode": "private", "trigger": "test", "status": "ok"})
 
 
+def test_unreadable_calls_alert_at_once_and_close_by_themselves(tmp_path, monkeypatch):
+    monkeypatch.setattr(H, "public_build", lambda owner, **k: None)
+    db = DB(tmp_path / "t.db")
+    runs = [_run(db, i) for i in range(3)]
+    for r in runs[:2]:
+        db.insert("sync_errors", {"run_id": r, "source_key": "web:example.org", "stage": "parse",
+                                  "message": "1 published research page(s) still show a call ...", "created_at": "x"})
+    A._system(db, runs[0], _Settings())                                          # the first run with the error
+    a = db.one("SELECT * FROM alerts WHERE dedupe_key='sys:parse:web:example.org'")
+    assert a["status"] == "new" and a["basis"] == "system" and a["title"] == "Calls on example.org can no longer be read"
+    A._system(db, runs[1], _Settings())
+    assert db.scalar("SELECT COUNT(*) FROM alerts") == 1                         # not also a 'Repeated sync errors' alert
+    A._system(db, runs[2], _Settings())                                          # the calls read again
+    assert db.scalar("SELECT status FROM alerts WHERE dedupe_key='sys:parse:web:example.org'") == "resolved"
+
+
 def test_reopen_keeps_dismissals_and_brings_back_resolved(tmp_path):
     db = DB(tmp_path / "t.db")
     rid = _run(db, 0)
