@@ -170,13 +170,16 @@ class Searcher:
                         "project_name": r["project_name"], "category": r["category"], "date": r["date"],
                         "superseded": bool(r["superseded"])})
         out.sort(key=lambda x: -x["score"])
-        # at most 3 chunks per document so one long report does not crowd out the rest
-        per_doc, final = {}, []
+        # at most 3 chunks per document so one long report does not crowd out the rest, and each passage once: a report
+        # assembled from part files repeats their text word for word (the higher-scored copy is kept)
+        per_doc, final, texts = {}, [], set()
         for x in out:
             n = per_doc.get(x["document_id"], 0)
-            if n >= 3:
+            norm = re.sub(r"\s+", " ", x["text"] or "").strip().lower()
+            if n >= 3 or norm in texts:
                 continue
             per_doc[x["document_id"]] = n + 1
+            texts.add(norm)
             final.append(x)
             if len(final) >= limit:
                 break

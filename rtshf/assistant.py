@@ -22,7 +22,7 @@ DECAY_TERMS = re.compile(r"(decay\w*|flat since|stopped working|no longer (?:wor
                          r"did not survive|fails out-of-sample|failed out-of-sample)", re.I)
 
 
-ALERT_RULES = "2026-12-14.1"     # version of the rules below; the backlog is consolidated once when it changes
+ALERT_RULES = "2026-12-16.1"     # version of the rules below; the backlog is consolidated once when it changes
 CONN_PER_RUN = 8                  # new speculative-connection alerts per sync, strongest first
 CONN_MIN_SALIENCE = 0.2           # both projects must cover the company, not just name it in passing
 
@@ -198,9 +198,13 @@ def run(ctx) -> dict:
             continue
         fm = db.one("SELECT * FROM financial_models WHERE project_id=? AND path=?", (c["project_id"], c["path"]))
         detail = "Changed outputs: " + "; ".join(f"{k}: {a:g} -> {b:g}" for k, (a, b) in list(moved.items())[:8])
-        theses = db.all("SELECT t.*, d.title AS doc_title, d.url FROM theses t LEFT JOIN documents d ON d.id=t.document_id "
-                        "WHERE t.status='active' AND (t.project_id=? OR (t.symbol IS NOT NULL AND t.symbol=?))",
-                        (c["project_id"], fm["symbol"] if fm else None))
+        older = fm is not None and bool(db.scalar("SELECT superseded FROM documents WHERE id=?", (fm["document_id"],), 0))
+        theses = [] if older else db.all(
+            "SELECT t.*, d.title AS doc_title, d.url FROM theses t LEFT JOIN documents d ON d.id=t.document_id "
+            "WHERE t.status='active' AND (t.project_id=? OR (t.symbol IS NOT NULL AND t.symbol=?))",
+            (c["project_id"], fm["symbol"] if fm else None))
+        if older:
+            detail += ". This is an older version of the model (a newer file replaces it), so it is not compared with the current call"
         new_val = after.get("price_target") or after.get("value_per_share")
         for t in theses:
             if new_val and t["target_price"] and abs(new_val / t["target_price"] - 1) > 0.02:
@@ -208,7 +212,7 @@ def run(ctx) -> dict:
                            f"({(new_val / t['target_price'] - 1) * 100:+.1f}%). The published memo may be outdated.")
         counts["model"] += _alert(db, rid, f"model:{c['project_id']}:{c['path']}:{sha1(dumps(after))[:10]}", "stale_thesis" if theses else "model_change",
                                   "actual_update", "warning" if theses else "notice",
-                                  f"Model outputs changed: {c['path'].rsplit('/', 1)[-1]}", detail,
+                                  f"Model outputs changed: {_file_name(c['path'])}", detail,
                                   [{"kind": "model", "path": c["path"], "project_id": c["project_id"]}] +
                                   [{"kind": "thesis", "id": t["id"], "url": t["url"]} for t in theses],
                                   {"project_id": c["project_id"]})
@@ -222,7 +226,7 @@ def run(ctx) -> dict:
             continue
         old = db.one("SELECT rating, target_price FROM theses WHERE id=?", (d["previous"][0],))
         counts["thesis"] += _alert(db, rid, f"thesisv:{c['path']}:{d.get('target')}:{d.get('stance')}", "thesis_changed", "actual_update",
-                                   "notice", f"{d.get('symbol')} thesis document changed ({c['path'].rsplit('/', 1)[-1]})",
+                                   "notice", f"{d.get('symbol')} thesis document changed ({_file_name(c['path'])})",
                                    f"Previous: {old['rating'] if old else '?'} {('$%g' % old['target_price']) if old and old['target_price'] else ''}; "
                                    f"now: {d.get('stance')} {('$%g' % d['target']) if d.get('target') else ''}. Recorded as a new version; "
                                    "the old one is kept as superseded.",
@@ -324,7 +328,10 @@ def consolidate_backlog(db: DB) -> int:
         twice); decay statements: one per project and statement (the first alert on it stays);
       - 'current call' alerts that name no earlier call although the call was already on record (its thesis row is
         more than a day older than the alert): the call went missing for a while (a page that could not be read) and
-        came back unchanged. The record used to forget a call that went missing, so its return looked like a new call.
+        came back unchanged. The record used to forget a call that went missing, so its return looked like a new call;
+      - model alerts that compared the model with calls since replaced, or whose figures an earlier workbook reader
+        misread (see _resolve_outdated_model_alerts); each says why it was closed;
+      - thesis-change alerts titled '... changed ()': a web page's address ends in '/', which left the name empty.
     The alert kept for a group takes the new key, so later syncs update it in place; the others are marked resolved.
     Alerts the user already set (seen/dismissed/resolved) keep that status. Logged in audit_log."""
     focus = _focus_symbols(db)
@@ -384,6 +391,13 @@ def consolidate_backlog(db: DB) -> int:
     for i in range(0, len(ids), 400):
         part = ids[i:i + 400]
         db.execute(f"UPDATE alerts SET status='resolved', updated_at=? WHERE id IN ({','.join('?' * len(part))})", [now_iso()] + part)
+    retitled = 0
+    for r in db.all("SELECT id, title, evidence FROM alerts WHERE kind='thesis_changed' AND title LIKE '%()'"):
+        path = next((e.get("path") for e in (loads(r["evidence"], []) or []) if e.get("path")), None)
+        if path and _file_name(path):           # a web page's address ends in '/', which left the name empty
+            db.execute("UPDATE alerts SET title=? WHERE id=?", (r["title"][:-2] + f"({_file_name(path)})", r["id"]))
+            retitled += 1
+    outdated = _resolve_outdated_model_alerts(db)
     restored = 0
     for r in db.all("SELECT id, created_at, subjects FROM alerts WHERE dedupe_key LIKE 'call:%' AND status IN ('new','seen') "
                     "AND detail LIKE 'No earlier call%'"):
@@ -395,9 +409,68 @@ def consolidate_backlog(db: DB) -> int:
                                    "missing for a while and came back unchanged, which is not a change.", r["id"]))
             restored += 1
     db.audit("assistant", "alerts.consolidate", "alerts",
-             {"rules": ALERT_RULES, "resolved": len(ids) + restored, "restored_calls": restored, "kept_and_rekeyed": renamed,
-              "groups": len(groups)})
-    return len(ids) + restored
+             {"rules": ALERT_RULES, "resolved": len(ids) + restored + outdated, "restored_calls": restored,
+              "outdated_model_alerts": outdated, "retitled": retitled, "kept_and_rekeyed": renamed, "groups": len(groups)})
+    return len(ids) + restored + outdated
+
+
+MOVED_RX = re.compile(r"(\w+): (-?[\d.]+(?:e[-+]?\d+)?) -> (-?[\d.]+(?:e[-+]?\d+)?)")
+STATED_RX = re.compile(r"states \$(\d[\d.]*?)(?:;|\s)")
+
+
+def _close(a: float, b: float) -> bool:
+    return abs(a - b) <= 1e-4 * max(1.0, abs(a), abs(b))
+
+
+def _resolve_outdated_model_alerts(db: DB) -> int:
+    """Close open model alerts that no longer describe anything true, saying why in the alert:
+      - a stale-call alert that compared the model with targets none of which is a current call any more (every call it
+        cited was replaced since; a call re-recorded with the same target still counts as current);
+      - figures the workbook reader no longer gives for the same file, unchanged since the alert and not followed by a
+        later alert on it (an earlier reader took the first number in a row, e.g. the Bear case or a probability)."""
+    n = 0
+    for a in db.all("SELECT * FROM alerts WHERE dedupe_key LIKE 'model:%' AND status IN ('new','seen') ORDER BY id"):
+        parts = a["dedupe_key"].split(":")
+        if len(parts) < 4 or not parts[1].isdigit():
+            continue
+        pid, path = int(parts[1]), ":".join(parts[2:-1])
+        reasons = []
+        tids = [e["id"] for e in (loads(a["evidence"], []) or []) if e.get("kind") == "thesis" and e.get("id")]
+        marks = ",".join("?" * len(tids))
+        stated = [float(x) for x in STATED_RX.findall(a["detail"] or "")]
+        if a["kind"] == "stale_thesis" and tids and stated and not db.scalar(
+                f"SELECT COUNT(*) FROM theses WHERE status='active' AND id IN ({marks})", tids, 0):
+            sym = db.scalar(f"SELECT symbol FROM theses WHERE id IN ({marks}) AND symbol IS NOT NULL", tids)
+            now = db.all("SELECT DISTINCT rating, target_price FROM theses WHERE status='active' AND symbol=?", (sym,)) if sym else []
+            if not any(r["target_price"] and _close(r["target_price"], s) for r in now for s in stated):
+                cur = " / ".join(r["rating"] + (f" ${r['target_price']:g}" if r["target_price"] else "") for r in now if r["rating"])
+                reasons.append("the calls it compared the model with ("
+                               + ", ".join(f"${s:g}" for s in dict.fromkeys(stated)) + ") have since been replaced"
+                               + (f"; the current {sym} call is {cur}" if cur else ""))
+        fm = db.one("SELECT outputs, modified FROM financial_models WHERE project_id=? AND path=?", (pid, path))
+        later = db.scalar("SELECT COUNT(*) FROM alerts WHERE dedupe_key LIKE ? AND id > ?", (f"model:{pid}:{path}:%", a["id"]), 0)
+        if fm and not later and fm["modified"] and str(fm["modified"])[:19] <= str(a["created_at"])[:19]:
+            now_out = {o["key"]: o["value"] for o in loads(fm["outputs"], []) or []}
+            said = {k: float(b) for k, _, b in MOVED_RX.findall((a["detail"] or "").split(". Thesis")[0])}
+            off = [k for k, v in said.items() if now_out.get(k) is None or not _close(now_out[k], v)]
+            if off:
+                reasons.append("an earlier version of the workbook reader took "
+                               + ("some of its figures" if len(off) < len(said) else "its figures")
+                               + " from other cells; the file, unchanged since, reads "
+                               + ", ".join((f"{k} {now_out[k]:g}" if now_out.get(k) is not None else f"no {k}")
+                                           + f" where the alert said {said[k]:g}" for k in off))
+        if reasons:
+            detail = (a["detail"] or "").rstrip()
+            detail += ("" if detail.endswith(".") else ".") + " Resolved: " + " ".join(r[0].upper() + r[1:] + "." for r in reasons)
+            db.execute("UPDATE alerts SET status='resolved', updated_at=?, detail=? WHERE id=?", (now_iso(), detail, a["id"]))
+            n += 1
+    return n
+
+
+def _file_name(path: str | None) -> str:
+    """The last part of a file path or page address ('/research/acme-memo/' -> 'acme-memo')."""
+    p = (path or "").rstrip("/")
+    return p.rsplit("/", 1)[-1] or (path or "")
 
 
 def _older_by_a_day(a, b) -> bool:

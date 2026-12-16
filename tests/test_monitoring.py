@@ -1,3 +1,5 @@
+import json
+
 from rtshf import assistant as A
 from rtshf import health as H
 from rtshf.db import DB
@@ -231,3 +233,101 @@ def test_closed_positions_are_not_holdings(tmp_path):
     for i, (sym, kind, q) in enumerate(rows):
         db.insert("transactions", {"fingerprint": str(i), "portfolio_id": pid, "date": "2026-12-01", "kind": kind, "symbol": sym, "qty": q})
     assert sorted(h["symbol"] for _, h in A._holdings(db)) == ["AMD", "UBER"]    # NVDA was sold; the AMD short is open
+
+
+def _model_alert(db, rid, key, kind, detail, created, theses=(), status="new"):
+    path = key.split(":")[2]
+    return db.insert("alerts", {"dedupe_key": key, "kind": kind, "basis": "actual_update", "severity": "notice",
+                                "title": f"Model outputs changed: {path}", "detail": detail, "status": status,
+                                "evidence": json.dumps([{"kind": "model", "path": path}] + [{"kind": "thesis", "id": t} for t in theses]),
+                                "created_at": created, "updated_at": created, "run_id": rid})
+
+
+def test_model_alerts_on_replaced_calls_or_misread_figures_close_and_say_why(tmp_path):
+    db = DB(tmp_path / "t.db")
+    rid = _run(db, 0)
+
+    def call(fp, sym, target, status):
+        return db.insert("theses", {"fingerprint": fp, "symbol": sym, "project_id": 3, "status": status, "stance": "long",
+                                    "rating": "BUY", "target_price": target})
+    widg_old, gadg_old = call("w1", "WIDG", 52.2, "superseded"), call("g1", "GADG", 30.0, "superseded")
+    call("w2", "WIDG", 58.0, "active")
+    call("g2", "GADG", 30.0, "active")                     # the same call recorded again from a newer document
+    models = {"models/WIDG_v2.xlsx": ([("value_per_share", 41.0)], "2026-12-01T10:00:00+00:00"),
+              "models/WIDG_thesis.xlsx": ([("bear_value", 11.5), ("value_per_share", 33.4), ("upside", 0.21)],
+                                          "2026-11-26T04:00:00+00:00"),
+              "models/GADG_model.xlsx": ([("price_target", 29.5)], "2026-12-01T00:00:00+00:00"),
+              "models/WIDG_wacc.xlsx": ([("wacc", 0.0935)], "2026-11-24T04:00:00+00:00"),
+              "models/WIDG_cases.xlsx": ([("bear_value", 0.0)], "2026-12-05T00:00:00+00:00")}
+    for path, (outs, modified) in models.items():
+        db.insert("financial_models", {"project_id": 3, "path": path, "modified": modified,
+                                       "outputs": json.dumps([{"key": k, "value": v} for k, v in outs])})
+
+    def states(t):
+        return f". Thesis 'memo' states ${t:g}; the model now gives $41 (-21.5%). The published memo may be outdated."
+    dismissed = _model_alert(db, rid, "model:3:models/WIDG_v2.xlsx:gggggggggg", "stale_thesis",
+                             "Changed outputs: value_per_share: 44 -> 45" + states(52.2), "2026-11-18T05:00:00+00:00", [widg_old],
+                             status="dismissed")
+    replaced = _model_alert(db, rid, "model:3:models/WIDG_v2.xlsx:aaaaaaaaaa", "stale_thesis",
+                            "Changed outputs: value_per_share: 45 -> 41" + states(52.2), "2026-12-03T05:10:00+00:00", [widg_old])
+    misread = _model_alert(db, rid, "model:3:models/WIDG_thesis.xlsx:bbbbbbbbbb", "model_change",
+                           "Changed outputs: bear_value: 19.6 -> 11.5; value_per_share: 19.6 -> 11.5; upside: 0.24 -> -0.47",
+                           "2026-11-26T05:10:00+00:00")
+    same_call = _model_alert(db, rid, "model:3:models/GADG_model.xlsx:cccccccccc", "stale_thesis",
+                             "Changed outputs: price_target: 31 -> 29.5" + states(30), "2026-12-02T00:00:00+00:00", [gadg_old])
+    right = _model_alert(db, rid, "model:3:models/WIDG_wacc.xlsx:dddddddddd", "model_change",
+                         "Changed outputs: wacc: 0.0912 -> 0.0935", "2026-11-24T05:10:00+00:00")
+    earlier = _model_alert(db, rid, "model:3:models/WIDG_cases.xlsx:eeeeeeeeee", "model_change",
+                           "Changed outputs: bear_value: 6.1 -> 4.4", "2026-11-25T05:10:00+00:00")      # a later alert follows
+    edited = _model_alert(db, rid, "model:3:models/WIDG_cases.xlsx:ffffffffff", "model_change",
+                          "Changed outputs: bear_value: 4.4 -> 2.2", "2026-11-25T17:10:00+00:00")       # the file changed since
+    page = db.insert("alerts", {"dedupe_key": "thesisv:/research/widget-memo/:58:long", "kind": "thesis_changed",
+                                "basis": "actual_update", "severity": "notice", "title": "WIDG thesis document changed ()",
+                                "detail": "d", "status": "new", "created_at": "x", "updated_at": "x", "run_id": rid,
+                                "evidence": json.dumps([{"kind": "document", "path": "/research/widget-memo/"}])})
+    assert A.consolidate_backlog(db) == 2
+    a = {r["id"]: r for r in db.all("SELECT * FROM alerts")}
+    assert a[replaced]["status"] == "resolved" and a[replaced]["detail"].endswith(
+        "outdated. Resolved: The calls it compared the model with ($52.2) have since been replaced; the current WIDG call is BUY $58.")
+    assert a[misread]["status"] == "resolved" and a[misread]["detail"].endswith(
+        "-0.47. Resolved: An earlier version of the workbook reader took some of its figures from other cells; the file, "
+        "unchanged since, reads value_per_share 33.4 where the alert said 11.5, upside 0.21 where the alert said -0.47.")
+    assert [a[i]["status"] for i in (same_call, right, earlier, edited, dismissed)] == ["new"] * 4 + ["dismissed"]
+    assert a[page]["title"] == "WIDG thesis document changed (widget-memo)"
+    audit = json.loads(db.scalar("SELECT detail FROM audit_log WHERE action='alerts.consolidate'"))
+    assert audit["outdated_model_alerts"] == 2 and audit["retitled"] == 1
+
+
+class _Ctx:
+    def __init__(self, db, rid):
+        self.db, self.run_id, self.stats, self.settings = db, rid, {}, _Settings()
+
+
+def test_an_older_version_of_a_model_is_not_compared_with_the_current_call(tmp_path, monkeypatch):
+    monkeypatch.setattr(H, "public_build", lambda owner, **k: None)
+    db = DB(tmp_path / "t.db")
+    _run(db, 0)
+    rid = _run(db, 1)
+    db.set_meta("alert_rules", A.ALERT_RULES)
+    memo = db.insert("documents", {"source_id": 1, "project_id": 3, "path": "/research/widget-memo/", "title": "Widget memo",
+                                   "status": "active"})
+    old_call = db.insert("theses", {"fingerprint": "w0", "symbol": "WIDG", "project_id": 3, "document_id": memo,
+                                    "status": "superseded", "stance": "long", "rating": "BUY", "target_price": 49.0})
+    db.insert("theses", {"fingerprint": "w1", "symbol": "WIDG", "project_id": 3, "document_id": memo, "status": "active",
+                         "stance": "long", "rating": "BUY", "target_price": 52.2})
+    for path, superseded in (("models/WIDG_v1.xlsx", 1), ("models/WIDG_v2.xlsx", 0)):
+        doc = db.insert("documents", {"source_id": 1, "project_id": 3, "path": path, "status": "active", "superseded": superseded})
+        db.insert("financial_models", {"document_id": doc, "project_id": 3, "symbol": "WIDG", "path": path, "outputs": "[]"})
+        db.insert("changes", {"run_id": rid, "source_key": "local:x", "project_id": 3, "kind": "model_outputs_changed", "path": path,
+                              "detail": json.dumps({"before": [{"key": "value_per_share", "value": 45.0}],
+                                                    "after": [{"key": "value_per_share", "value": 41.0}]})})
+    db.insert("changes", {"run_id": rid, "source_key": "web:example.org", "project_id": 3, "kind": "thesis_version",
+                          "path": "/research/widget-memo/",
+                          "detail": json.dumps({"previous": [old_call], "symbol": "WIDG", "target": 52.2, "stance": "long"})})
+    A.run(_Ctx(db, rid))
+    old = db.one("SELECT * FROM alerts WHERE dedupe_key LIKE 'model:3:models/WIDG_v1.xlsx:%'")
+    new = db.one("SELECT * FROM alerts WHERE dedupe_key LIKE 'model:3:models/WIDG_v2.xlsx:%'")
+    assert old["kind"] == "model_change" and "older version of the model" in old["detail"] and "states $" not in old["detail"]
+    assert old["title"] == "Model outputs changed: WIDG_v1.xlsx"
+    assert new["kind"] == "stale_thesis" and "states $52.2" in new["detail"]
+    assert db.scalar("SELECT title FROM alerts WHERE kind='thesis_changed'") == "WIDG thesis document changed (widget-memo)"

@@ -185,3 +185,29 @@ def test_model_outputs_take_the_base_case_column_and_skip_grid_corners():
     assert "wacc" not in out                                                 # 0.02 is a growth-axis value of the grid
     plain = M.analyse({"sheets": [{"name": "DCF", "rows": [["Implied share price", 12.5, 13.0], ["WACC", 0.104]]}]}, "m.xlsx")
     assert {o["key"]: o["value"] for o in plain["outputs"]} == {"value_per_share": 12.5, "wacc": 0.104}
+
+
+def test_case_values_come_from_the_value_column_not_probabilities_dials_or_revenue():
+    from rtshf.extract import finmodels as M
+
+    def read(*sheets):
+        info = M.analyse({"sheets": [{"name": n, "rows": r} for n, r in sheets]}, "ACME_Model.xlsx")
+        return {o["key"]: o["value"] for o in info["outputs"]}
+
+    # cases as rows, the probability before the value (made-up numbers)
+    out = read(("Cover", [["Scenario valuation"], ["Scenario", None, "Probability", "DCF value", "Implied return"],
+                          ["Bear", None, 0.25, 9.1, -0.55], ["Base", None, 0.5, 24.6, 0.22], ["Bull", None, 0.25, 38.2, 0.9]]))
+    assert (out["bear_value"], out["base_value"], out["bull_value"]) == (9.1, 24.6, 38.2)
+    assert out["value_per_share"] == 24.6                     # the Base row under the 'DCF value' header, not the first row
+    # cases as columns: probabilities and revenue by case come before the value per share, and a dial table has no values
+    out = read(("Summary", [[None, None, "Bear", "Base", "Bull", "Weighted"], ["Probability", "%", 0.25, 0.5, 0.25, 1],
+                            ["Revenue ($M)", None, 5100.0, 6200.0, 7400.0], ["DCF value per share", "$", 9.1, 24.6, 38.2, 24.1]]),
+               ("Dials", [["Dial", "Unit", "Bear", "Base", "Bull"], ["Share of market", "%", 0.61, 0.66, 0.7]]))
+    assert (out["bear_value"], out["base_value"], out["bull_value"], out["value_per_share"]) == (9.1, 24.6, 38.2, 24.6)
+    assert not {"bear_value", "base_value"} & set(read(("Dials", [["Dial", "Unit", "Bear", "Base", "Bull"], ["Share", "%", 0.61, 0.66, 0.7]])))
+    # a change log names each case many times: not the scenario table; a bear case at $0 is a value
+    out = read(("Change_Log", [["Case", "Step", "Value", "Delta"], ["Bear", "v1", 3.0, 0], ["Bear", "v2", 4.0, 1.0],
+                               ["Base", "v1", 20.0, 0], ["Base", "v2", 21.0, 1.0], ["Bull", "v1", 30.0, 0]]),
+               ("Thesis", [[None, "Case", "Prob.", "Value/sh", "vs price"], [None, "Bear", 0.3, 0, -1.0],
+                           [None, "Base", 0.5, 17.5, -0.4], [None, "Bull", 0.2, 61.0, 1.3]]))
+    assert (out["bear_value"], out["base_value"], out["bull_value"]) == (0, 17.5, 61.0)

@@ -41,6 +41,19 @@ INTENTS = [
 ]
 
 
+# the author's own label on a result that must not be used: 'Run A (INVALID: ...)', 'the industry-code bug: ...' (but not
+# 'the bug ... Corrected codes give ...', which is the corrected result), superseded or discarded runs
+AUTHOR_INVALID = re.compile(r"\binvalid(?:ated)?\b|\b(?:superseded|discarded|retracted|do not use)\b|\bbug\b(?!.*\b(?:correct|fix)\w*)",
+                            re.I | re.S)
+# the author's own statement that a result missed the bar it was tested against
+AUTHOR_FAILED = re.compile(r"\bshort of (?:the |its |a )?(?:pre-?registered|threshold|bar|cut-?off|hurdle|required)|"
+                           r"\b(?:does|did) not (?:clear|pass|survive|meet)\b|\bfail(?:s|ed)? (?:the|its) (?:pre-?registered|threshold|test|bar)", re.I)
+# first words of company names that name many things, never one company in a question
+GENERIC_FIRST = {"advanced", "american", "applied", "bank", "capital", "china", "cloud", "credit", "data", "digital", "eastern",
+                 "energy", "first", "general", "global", "international", "micro", "national", "new", "northern", "power",
+                 "royal", "southern", "super", "taiwan", "texas", "the", "united", "western"}
+
+
 def _ev(kind, text, **kw) -> dict:
     d = {"kind": kind, "text": text}
     d.update({k: v for k, v in kw.items() if v is not None})
@@ -54,13 +67,36 @@ class Answerer:
         self.tax = Taxonomy(settings.taxonomy)
         self.linker = build_linker(db, self.tax)
         self.searcher = Searcher(db, settings)
+        self._short: dict | None = None
 
     # ------------------------------------------------------------------ entity detection
+    def short_names(self) -> dict[str, str]:
+        """'Acme' -> ACME for 'Acme Widgets Inc': the first word of the name of a company the research is about (an active
+        call, or the main subject of a project). Used for questions only: in documents a first word is often an ordinary
+        word, a unit or a surname, so the document linker needs the full name."""
+        if self._short is None:
+            subjects = {r[0] for r in self.db.all("SELECT DISTINCT symbol FROM theses WHERE status='active' AND symbol IS NOT NULL")}
+            subjects |= {r[0] for r in self.db.all("""SELECT DISTINCT e.symbol FROM project_entities pe JOIN entities e ON e.id=pe.entity_id
+                                                      WHERE e.kind='company' AND pe.salience >= 0.25 AND e.symbol IS NOT NULL""")}
+            firsts: dict = defaultdict(set)
+            for sym, name in self.db.all("SELECT symbol, name FROM securities WHERE name IS NOT NULL"):
+                words = name.split()
+                if len(words) >= 2 and re.fullmatch(r"[A-Za-z][A-Za-z'\-]{3,}", words[0]):
+                    firsts[words[0].lower()].add(sym)
+            self._short = {w: next(iter(syms)) for w, syms in firsts.items()
+                           if len(syms) == 1 and w not in GENERIC_FIRST and next(iter(syms)) in subjects}
+        return self._short
+
     def detect(self, q: str) -> dict:
         companies = [s for s, _ in self.linker.companies(q).most_common()]
         for tok in re.findall(r"\b[A-Z]{2,5}\b", q):                # bare tickers the linker treats as ambiguous
             if tok not in companies and self.db.one("SELECT 1 FROM securities WHERE symbol=?", (tok,)) and tok not in ("AI", "US"):
                 companies.append(tok)
+        if not companies:                                           # 'Acme' for Acme Widgets: a name, capitalised
+            for word in re.findall(r"\b[A-Z][A-Za-z'\-]{3,}\b", q):
+                sym = self.short_names().get(word.lower())
+                if sym and sym not in companies:
+                    companies.append(sym)
         themes = []
         for rx, key in NAME_THEMES.items():
             if re.search(rx, q, re.I) and key not in themes:
@@ -356,11 +392,18 @@ class Answerer:
         rows = self.db.all("""SELECT e.*, p.slug, p.name AS pname, d.url, d.path, d.title FROM experiments e
                               LEFT JOIN projects p ON p.id=e.project_id LEFT JOIN documents d ON d.id=e.document_id
                               WHERE e.status='active' AND p.relevance='investment'""")
-        passing, near, failing, untested = [], [], [], 0
-        for r in rows:
+        passing, near, failing, untested, invalid, seen = [], [], [], 0, 0, set()
+        for r in sorted(rows, key=lambda r: -(r["oos"] or 0)):      # of two copies of one result, keep the out-of-sample one
             m = loads(r["metrics"], {}) or {}
             if not any(k in m for k in ("alpha", "sharpe", "ann_return", "cagr", "ic", "ir")):
                 continue
+            if AUTHOR_INVALID.search(r["name"] or ""):
+                invalid += 1                # the author marked this result as not to be used: it is no evidence either way
+                continue
+            same = (r["project_id"], tuple(sorted((k, f"{v:.3g}") for k, v in m.items() if isinstance(v, (int, float)))))
+            if same in seen:
+                continue                    # one result written to two files (a report sentence and its results table)
+            seen.add(same)
             flags = {f["flag"] for f in (loads(r["flags"], []) or []) if f.get("status") in ("possible", "detected")}
             t = abs(m.get("t_stat", 0) or 0)
             p = m.get("p_value")
@@ -371,7 +414,9 @@ class Answerer:
                 untested += 1
                 continue
             positive = (m.get("alpha", 0) or 0) > 0 or (m.get("sharpe", 0) or 0) > 0 or (m.get("ic", 0) or 0) > 0 or (m.get("ann_return", 0) or 0) > 0
-            if sig and positive and not ({"synthetic_data", "holdout_reuse"} & flags) and r["costs"] in ("stated", "mixed"):
+            if AUTHOR_FAILED.search(r["name"] or ""):
+                failing.append(item)        # the author's own bar was not met ('just short of the pre-registered t >= 2.5')
+            elif sig and positive and not ({"synthetic_data", "holdout_reuse"} & flags) and r["costs"] in ("stated", "mixed"):
                 passing.append(item)
             elif (sig or weak) and positive:
                 near.append(item)
@@ -400,7 +445,10 @@ class Answerer:
             lines.append("\n**Tested out-of-sample and did not hold**: " + ", ".join(sorted({r['pname'] for r, _, _ in failing})))
         res = {"answer": "\n".join(lines), "evidence": ev}
         res["notes"] = ["Experiments and their out-of-sample/cost labels are extracted automatically from reports and result files; "
-                        "a 'passing' label means the text and numbers meet the rule, not that the result is independently replicated."]
+                        "a 'passing' label means the text and numbers meet the rule (t >= 2 or p < 0.05, costs stated, no red flag), "
+                        "not that the result is independently replicated or survives the project's own multiple-testing correction."]
+        if invalid:
+            res["notes"].append(f"{invalid} results their author marked invalid (or produced by a bug the author named) were left out.")
         res["notes"] += self._superseded_note()
         return res
 
@@ -476,8 +524,8 @@ class Answerer:
             t = abs(m.get("t_stat", 0) or 0)
             p = m.get("p_value")
             name = (r["name"] or "").lower()
-            if re.search(r"\b(invalid|bug|wrong|superseded|discarded|error in)\b", name):
-                invalid += 1                # the author marked this result as not to be used
+            if AUTHOR_INVALID.search(name) or r["verdict"] == "rejected":
+                invalid += 1                # the author marked this result as not to be used, or rejected the hypothesis
                 continue
             if t > 25:                      # beyond what a predictive test in these projects produces: a parse slip or a level regression
                 dropped += 1
@@ -514,7 +562,7 @@ class Answerer:
         notes = ["Strength = the result's t-stat (capped at 12), p < 0.05, or IC; forecast evaluations weighted up, exploratory and "
                  "synthetic results down. It is a statistical ranking, not a measure of economic value."]
         if invalid:
-            notes.append(f"{invalid} results the author labelled invalid, buggy or superseded were left out.")
+            notes.append(f"{invalid} results their author marked invalid or rejected were left out.")
         if dropped:
             notes.append(f"{dropped} results with |t| > 25 were left out as implausible for a predictive test.")
         notes += self._superseded_note()
