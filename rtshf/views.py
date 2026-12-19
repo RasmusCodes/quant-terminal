@@ -103,7 +103,8 @@ class Views:
             q += " AND f.project_id=?"
             args.append(project_id)
         if symbol:
-            q += " AND f.entities LIKE ?"
+            # what the research says about a company now: not older versions of a document
+            q += " AND f.entities LIKE ? AND COALESCE(d.superseded, 0)=0"
             args.append(f'%"{symbol}"%')
         if claim_type:
             q += " AND f.claim_type=?"

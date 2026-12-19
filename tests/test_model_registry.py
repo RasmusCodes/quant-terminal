@@ -14,6 +14,15 @@ def test_model_artifact_rules():
     assert not C.is_model_artifact("notes/readme.md")
 
 
+def test_summary_is_the_paragraph_under_the_title_not_a_status_line():
+    status = "**Status, 2026-11-02.** The pilot is complete: 12 widgets over three sessions; the holdout runs to the spring.\n"
+    text = ("# Widget study\nAn empirical study of how widget prices settle after a recall, on a pilot sample drawn in the autumn.\n\n"
+            + status)
+    assert C._summary(None, "", [], text, None, 1).startswith("An empirical study of how widget prices settle")
+    assert C._summary(None, "", [], "# Widget study\n" + status, None, 1) == ""
+    assert C._summary(None, "", ["A repository description that is long enough"], text, None, 1).startswith("A repository")
+
+
 def test_run_folders_collapse_into_one_entry(tmp_path):
     db = DB(tmp_path / "t.db")
     pid = db.insert("projects", {"slug": "lab", "name": "lab"})

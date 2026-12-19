@@ -86,11 +86,17 @@ SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z(\"“*])")
 
 
 def statements(text: str) -> list[tuple[int, str]]:
-    """(line offset, statement) pairs: bullet items whole, paragraphs split into sentences."""
+    """(line offset, statement) pairs: bullet items whole, paragraphs split into sentences.
+
+    A list item keeps its continuation lines ('- Hit rate is 54% in the first half and' + '  -0.031 (t -2.75) in the
+    second.' is one statement), and the sub-items of an item ending in a colon join it ('Widgets work:' + the
+    conditions listed under it). A lead-in ending in a colon is not a statement on its own, and neither is a
+    figure directive line ('[[pair a.png | Exhibit 1 ...]]')."""
     out: list[tuple[int, str]] = []
     para: list[str] = []
     para_start = 0
-    lines = text.splitlines()
+    item = None             # out index of the open list item: continuation lines join it
+    lead = None             # (out index, indent) of an open item ending in ':': deeper sub-items join it
 
     def flush_para():
         nonlocal para
@@ -100,21 +106,36 @@ def statements(text: str) -> list[tuple[int, str]]:
                 out.append((para_start, s.strip()))
             para = []
 
-    for i, line in enumerate(lines):
+    def extend(j: int, s: str):
+        out[j] = (out[j][0], out[j][1].rstrip() + " " + s)
+
+    for i, line in enumerate(text.splitlines()):
         s = line.strip()
-        if not s or s.startswith(("|", "```", "#", "<", "![", ">")) or s.count("|") >= 3:
+        if not s or s.startswith(("|", "```", "#", "<", "![", ">", "[[")) or s.count("|") >= 3:
             flush_para()
+            item = lead = None
             continue
         m = BULLET.match(line)
         if m:
             flush_para()
-            out.append((i, m.group(1).strip()))
+            indent = len(line) - len(line.lstrip())
+            body = m.group(1).strip()
+            if lead is not None and indent > lead[1]:
+                extend(lead[0], body)
+                item = lead[0]
+                continue
+            out.append((i, body))
+            item = len(out) - 1
+            lead = (item, indent) if _clean_md(body).endswith(":") else None
+            continue
+        if item is not None:
+            extend(item, s)
             continue
         if not para:
             para_start = i
         para.append(s)
     flush_para()
-    return [(i, _clean_md(s)) for i, s in out if s]
+    return [(i, c) for i, c in ((i, _clean_md(s)) for i, s in out) if c and not c.endswith(":")]
 
 
 def _clean_md(s: str) -> str:

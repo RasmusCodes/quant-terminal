@@ -146,7 +146,8 @@ CREATE TABLE IF NOT EXISTS experiments (
   fingerprint TEXT NOT NULL UNIQUE,
   project_id INTEGER, document_id INTEGER,
   name TEXT, hypothesis TEXT,
-  result_kind TEXT,                   -- historical_backtest | simulation | statistical_study | forecast_evaluation | live | paper | synthetic_demo
+  statement TEXT,                     -- the whole sentence a text result was read from (its name is cut to 140 characters)
+  result_kind TEXT,                  -- historical_backtest | simulation | statistical_study | forecast_evaluation | live | paper | synthetic_demo
   datasets TEXT, periods TEXT, oos INTEGER, costs TEXT, significance TEXT, verdict TEXT,
   metrics TEXT, limitations TEXT, reproducibility TEXT, flags TEXT,
   source_kind TEXT,                   -- results_file | report_table | text | hypothesis | sdk
@@ -300,7 +301,7 @@ class DB:
 
     def _migrate(self) -> None:
         """Additive column migrations for databases created by earlier versions."""
-        wanted = {"theses": {"method": "TEXT", "meta": "TEXT"}}
+        wanted = {"theses": {"method": "TEXT", "meta": "TEXT"}, "experiments": {"statement": "TEXT"}}
         for table, cols in wanted.items():
             have = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
             for col, typ in cols.items():

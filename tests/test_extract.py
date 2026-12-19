@@ -141,6 +141,21 @@ def test_markdown_tables_and_hypotheses():
     assert hx and hx[0].hypothesis == "H14" and hx[0].verdict == "supported"
 
 
+def test_results_in_a_section_its_author_marks_invalid_are_invalid():
+    md = ("# Note 3: widget timing\n\n## 4. Evidence\n\n### 4.2 The first test (invalid, reported for completeness)\n\n"
+          "- **The result as first registered.** The timed book ran at a Sharpe of 2.10 against 2.60 for the static book "
+          "(difference -0.50, p < 0.001).\n\n"
+          "### 4.3 Triggers and invalidation conditions\n\n"
+          "- The timed book earns 0.4% a month at a Sharpe of 0.55 (t 2.3) in the corrected test.\n")
+    exps = {e.metrics.get("sharpe"): e for e in X.from_text(chunk_text(md), "note3.md")}
+    assert exps[2.1].verdict == "invalid: 4.2 The first test (invalid, reported for completeness)"
+    assert exps[0.55].verdict is None                          # 'invalidation' is another word; only the innermost heading counts
+    tables = ("### Run A (INVALID: stale prices)\n\n| Book | Sharpe | t |\n|---|---|---|\n| Timed | 2.10 | 9.1 |\n\n"
+              "### Run B\n\n| Book | Sharpe | t |\n|---|---|---|\n| Timed | 0.55 | 2.3 |\n")
+    a, b = X.from_markdown_tables(tables, "tables.md")
+    assert a.verdict == "invalid: Run A (INVALID: stale prices)" and b.verdict is None
+
+
 def test_results_file_json():
     raw = '[{"name": "momentum", "metrics": {"sharpe": 0.8, "t_stat": 2.4}, "oos": true, "costs": "stated"}]'
     exps, strategies = X.from_results_file("results/rts_experiments.json", "json", raw)
@@ -164,6 +179,44 @@ def test_signal_sniffer():
     mb = S.sniff_csv("data/book.csv", book)
     out = {s["instrument"]: s["direction"] for s in S.load_signals(book, mb)}
     assert out == {"AMD": -1, "NVDA": 1}
+
+
+def test_list_items_keep_their_continuation_lines_and_lead_ins_are_not_statements():
+    text = ("**Risks to the call (upside for the stock):**\n\n"
+            "1. Widgets work:\n"
+            "   - a second customer independent of the first;\n"
+            "   - margins above 30% for two years.\n"
+            "2. Hit rate is 54% in the first half and\n"
+            "   -0.031 (t -2.75) in the second half.\n\n"
+            "[[pair fig_a.png | Exhibit 2.\n")
+    assert [s for _, s in C.statements(text)] == [            # made-up text
+        "Widgets work: a second customer independent of the first; margins above 30% for two years.",
+        "Hit rate is 54% in the first half and -0.031 (t -2.75) in the second half."]
+
+
+def test_not_preregistered_is_not_out_of_sample():
+    assert not X.OOS.search("Part B exploratory (NOT pre-registered): realized-vol level")
+    assert not X.OOS.search("a non-preregistered variant of the book")
+    assert X.OOS.search("The pre-registered holdout, 2019-2024")
+
+
+def test_a_results_file_states_its_own_verdict():
+    raw = ('{"name": "EXP-0001", "metrics": {"sharpe": 1.6, "t_stat": 9.8, "n_obs": 410}, '      # made-up numbers
+           '"report": {"verdict": "insufficient", "verdict_reason": "no out-of-sample period"}}')
+    exps, _ = X.from_results_file("dashboard/data/experiments/EXP-0001.json", "json", raw)
+    assert exps and exps[0].verdict == "insufficient: no out-of-sample period"
+    plain, _ = X.from_results_file("r.json", "json", '{"name": "m", "sharpe": 0.8, "t_stat": 2.4}')
+    assert plain[0].verdict is None
+
+
+def test_an_entry_price_is_not_a_price_target():
+    from rtshf.extract import finmodels as M
+    rows = [["DCF value per share", 24.6], ["Or: a lower entry price (weighted value less a margin of safety)", 21.39]]   # made-up
+    out = {o["key"]: o["value"] for o in M.analyse({"sheets": [{"name": "Thesis", "rows": rows}]}, "ACME_thesis.xlsx")["outputs"]}
+    assert "price_target" not in out
+    rows.append(["12-month price target", 27.3])
+    out = {o["key"]: o["value"] for o in M.analyse({"sheets": [{"name": "Thesis", "rows": rows}]}, "ACME_thesis.xlsx")["outputs"]}
+    assert out["price_target"] == 27.3
 
 
 def test_front_matter_lines_preserved():

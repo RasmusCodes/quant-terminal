@@ -50,8 +50,157 @@ def test_results_their_author_set_aside_are_not_evidence(tmp_path, monkeypatch):
     assert "just short" not in passing                                     # the author's own bar was not met
     assert any("2 results their author marked invalid" in n for n in res["notes"])
     pred = a.h_predictive("Which results are most predictive?", {"companies": [], "themes": [], "projects": []})
-    assert "Momentum overlay" not in pred["answer"] and "INVALID" not in pred["answer"]
-    assert any("3 results their author marked invalid or rejected" in n for n in pred["notes"])
+    assert "Momentum overlay" not in pred["answer"] and "INVALID" not in pred["answer"] and "just short" not in pred["answer"]
+    assert any(n.startswith("2 significant results that their author marked invalid") for n in pred["notes"])
+    assert any(n.startswith("2 significant results that their own text or verdict says did not work") for n in pred["notes"])
+
+
+NONE = {"companies": [], "themes": [], "projects": []}
+
+
+def test_predictive_results_that_did_not_work_are_not_ranked(tmp_path, monkeypatch):
+    s = _settings(tmp_path, monkeypatch)
+    db = DB(s.db_path)
+    rows = [  # (name, metrics, verdict, oos) - made-up results
+        ("Direction rule (up/down)", {"t_stat": -7.3, "hit_rate": 50.4}, "the rule nets -2.4 cents per share per trade (t = -7.3): no edge", 1),
+        ("For rule B the mean was -61 bps (t = -4.2): all six sessions lost", {"t_stat": -4.2}, None, 1),
+        ("Walk-forward (out of sample) - top decile", {"t_stat": -3.7}, None, 1),
+        ("High short interest predicts lower returns (t -3.1)", {"t_stat": -3.1}, None, 1),
+        ("Margin signal rank IC", {"ic": 0.05, "t_stat": 3.2}, None, 1),
+        ("backtest: 7", {"n_obs": 6, "t_stat": 5.1, "p_value": 3e-7}, None, 0),
+        ("Placebo: dates shifted by a year", {"t_stat": 4.1}, None, 1),
+        ("Carry rule alpha", {"alpha": -0.02, "t_stat": -2.5}, None, 1),
+        ("EXP-0002", {"sharpe": 1.6, "t_stat": 9.8, "n_obs": 410}, "insufficient: no out-of-sample period", 0)]
+    for i, (name, m, verdict, oos) in enumerate(rows, start=1):
+        db.insert("projects", {"id": i, "slug": f"lab-{i}", "name": f"Lab {i}", "relevance": "investment"})
+        db.insert("experiments", {"fingerprint": f"e{i}", "project_id": i, "name": name, "oos": oos, "verdict": verdict,
+                                  "metrics": json.dumps(m), "status": "active"})
+    pred = Answerer(db, s).h_predictive("Which results are most predictive?", NONE)
+    kept = ("top decile", "predicts lower returns", "Margin signal")
+    gone = ("Direction rule", "sessions lost", "backtest: 7", "Placebo", "Carry rule", "EXP-0002")
+    assert all(k in pred["answer"] for k in kept) and not any(g in pred["answer"] for g in gone)
+    notes = " ".join(pred["notes"])
+    for n, label in ((3, "did not work"), (1, "trading rule's loss"), (1, "placebo"), (1, "fewer than 10 observations")):
+        assert f"{n} significant results that" in notes and label in notes
+
+
+def test_copies_of_a_result_count_once_and_share_their_authors_labels(tmp_path, monkeypatch):
+    s = _settings(tmp_path, monkeypatch)
+    db = DB(s.db_path)
+    db.insert("projects", {"id": 1, "slug": "pairs-lab", "name": "Pairs lab", "relevance": "investment"})
+    rows = [  # (name, metrics, oos, costs) - made-up results
+        ("Summary: plain pairs net +0.4%/yr at a Sharpe of 0.41 while screened pairs lose (gap p = 0.03); the winner is "
+         "marginal, t = 1.6", {"sharpe": 0.41, "t_stat": 1.6, "p_value": 0.03}, 1, "mixed"),
+        ("Plain pairs beat screened pairs out of sample (Sharpe 0.41; gap p = 0.03)", {"sharpe": 0.41, "p_value": 0.03}, 1, "mixed"),
+        ("Run A as first registered (INVALID: stale prices) — Timed book", {"sharpe": 2.71, "t_stat": 13.6, "ann_return": 0.31}, 0, None),
+        ("run_a_performance: Timed book", {"sharpe": 2.7109, "t_stat": 13.58, "ann_return": 0.3104, "n_obs": 2500}, 0, None),
+        ("Carry book, holdout", {"sharpe": 0.62, "t_stat": 2.9}, 1, "stated")]
+    for i, (name, m, oos, costs) in enumerate(rows):
+        db.insert("experiments", {"fingerprint": f"e{i}", "project_id": 1, "name": name, "oos": oos, "costs": costs,
+                                  "metrics": json.dumps(m), "status": "active"})
+    a = Answerer(db, s)
+    res = a.h_oos_alpha("Which strategies work out of sample?", NONE)
+    passing = res["answer"].split("**Passing**")[1].split("**Borderline")[0]
+    near = res["answer"].split("**Borderline / incomplete**")[1]
+    assert "Carry book" in passing and "pairs" not in passing        # the p-value is the gap's; the result's own t is 1.6
+    assert near.count("pairs") == 2 and "Summary" in near             # once (the name mentions pairs twice), the fuller copy
+    pred = a.h_predictive("Which results are most predictive?", NONE)
+    assert "Carry book" in pred["answer"] and "Timed book" not in pred["answer"] and "pairs" not in pred["answer"]
+    assert any("their author marked invalid" in n for n in pred["notes"])   # the CSV copy of a table marked invalid
+
+
+def test_a_result_whose_verdict_says_no_edge_did_not_hold_out_of_sample(tmp_path, monkeypatch):
+    s = _settings(tmp_path, monkeypatch)
+    db = DB(s.db_path)
+    db.insert("projects", {"id": 1, "slug": "rule-lab", "name": "Rule lab", "relevance": "investment"})
+    db.insert("projects", {"id": 2, "slug": "control-lab", "name": "Control lab", "relevance": "investment"})
+    db.insert("experiments", {"fingerprint": "a", "project_id": 1, "name": "Taker rule, holdout", "oos": 1, "costs": "stated",
+                              "verdict": "nets -0.4 cents per trade: no edge", "metrics": json.dumps({"sharpe": 0.4, "t_stat": 2.6}),
+                              "status": "active"})
+    db.insert("experiments", {"fingerprint": "b", "project_id": 2, "name": "Placebo book, holdout", "oos": 1, "costs": "stated",
+                              "metrics": json.dumps({"sharpe": 0.5, "t_stat": 2.8}), "status": "active"})
+    res = Answerer(db, s).h_oos_alpha("Which strategies work out of sample?", NONE)
+    assert "**Passing**" not in res["answer"] and "Tested out-of-sample and did not hold**: Rule lab" in res["answer"]
+    assert any("1 placebo (control) rows" in n for n in res["notes"])
+
+
+def _company(db, sym="ACME", name="Acme Widgets Inc"):
+    eid = db.insert("entities", {"kind": "company", "key": f"company:{sym}", "name": name, "symbol": sym, "meta": "{}"})
+    db.insert("securities", {"symbol": sym, "name": name, "entity_id": eid})
+    return eid
+
+
+def _doc(db, i, path, superseded=0, doc_type="memo", pid=1):
+    db.insert("documents", {"id": i, "source_id": 1, "project_id": pid, "path": path, "title": path, "doc_type": doc_type,
+                            "status": "active", "superseded": superseded, "date": f"2026-11-{10 + i:02d}"})
+
+
+def _finding(db, i, doc, text, polarity, pid=1):
+    db.insert("findings", {"fingerprint": f"f{i}", "project_id": pid, "document_id": doc, "text": text, "claim_type": "observed_fact",
+                           "polarity": polarity, "entities": '["ACME"]', "importance": 0.8, "status": "active"})
+
+
+def test_contradicting_evidence_comes_from_current_documents_and_open_alerts(tmp_path, monkeypatch):
+    s = _settings(tmp_path, monkeypatch)
+    db = DB(s.db_path)
+    _company(db)
+    db.insert("projects", {"id": 1, "slug": "acme-notes", "name": "Acme notes", "relevance": "investment"})
+    for i, path, sup in ((1, "acme_memo_v2.md", 0), (2, "acme_memo_v1.md", 0), (3, "archive/acme_memo_v0.md", 1), (4, "channel_check.md", 0)):
+        _doc(db, i, path, sup)
+    db.insert("theses", {"fingerprint": "t1", "symbol": "ACME", "project_id": 1, "document_id": 1, "stance": "long", "rating": "BUY",
+                         "target_price": 50.0, "status": "active", "thesis_date": "2026-11-11"})
+    db.insert("theses", {"fingerprint": "t2", "symbol": "ACME", "project_id": 1, "document_id": 2, "stance": "long", "rating": "BUY",
+                         "target_price": 40.0, "status": "superseded", "thesis_date": "2026-10-01"})
+    _finding(db, 1, 4, "Channel checks show widget orders fell 20% in November.", -0.6)
+    _finding(db, 2, 2, "At $40 the stock prices in a recession and weak demand.", -0.6)
+    _finding(db, 3, 3, "Margins fell sharply in the archived draft.", -0.6)
+    for i, (title, status) in enumerate((("ACME call changed: BUY $50", "new"), ("ACME model vs the old $40 call", "resolved"),
+                                         ("ACME call changed: BUY $50", "seen")), start=1):
+        db.insert("alerts", {"dedupe_key": f"k{i}", "kind": "thesis_changed", "title": title, "subjects": '{"symbols": ["ACME"]}',
+                             "status": status})
+    res = Answerer(db, s).h_thesis_contra("What evidence contradicts my ACME thesis?", {**NONE, "companies": ["ACME"]})
+    assert "widget orders fell" in res["answer"]
+    assert "recession" not in res["answer"] and "archived draft" not in res["answer"]
+    assert res["answer"].count("ACME call changed") == 1 and "old $40 call" not in res["answer"]
+    assert any("1 document(s) whose call on ACME was replaced" in n for n in res["notes"])
+
+
+def test_a_company_dossier_states_each_call_once_and_names_automated_reports(tmp_path, monkeypatch):
+    s = _settings(tmp_path, monkeypatch)
+    db = DB(s.db_path)
+    eid = _company(db)
+    db.insert("projects", {"id": 1, "slug": "acme-notes", "name": "Acme notes", "relevance": "investment"})
+    db.insert("projects", {"id": 2, "slug": "news-bot", "name": "News bot", "relevance": "investment"})
+    for i in (1, 2, 3, 4):
+        _doc(db, i, f"acme_{i}.md")
+    _doc(db, 5, "reports/acme_digest.md", doc_type="automated_report", pid=2)
+    for i, (doc, target, status) in enumerate(((1, 50.0, "active"), (2, 50.0, "active"), (3, 50.0, "active"), (4, 40.0, "superseded"))):
+        db.insert("theses", {"fingerprint": f"t{i}", "symbol": "ACME", "project_id": 1, "document_id": doc, "stance": "long",
+                             "rating": "BUY", "target_price": target, "status": status, "thesis_date": f"2026-11-{10 + i}"})
+    db.insert("chunks", {"id": 1, "document_id": 5, "seq": 0, "text": "Acme Widgets is a strong buy."})
+    db.insert("mentions", {"entity_id": eid, "chunk_id": 1, "document_id": 5, "count": 1})
+    _finding(db, 1, 5, "Acme Widgets is a strong buy with a $90 target.", 0.8, pid=2)
+    res = Answerer(db, s).h_company("What research have I done on ACME?", {**NONE, "companies": ["ACME"]})
+    a = res["answer"]
+    assert a.count("BUY target $50") == 1 and "stated in 3 documents" in a
+    assert "Earlier call, replaced: BUY target $40" in a
+    assert "1 report drafted by a language model mention" in a and "acme_digest" in a
+    assert "$90 target" not in a                            # nothing from the automated report is used as a finding
+
+
+def test_which_projects_use_a_kind_of_data(tmp_path, monkeypatch):
+    s = _settings(tmp_path, monkeypatch)
+    db = DB(s.db_path)
+    ids = {k: db.insert("entities", {"kind": "data_source", "key": f"data:{k}", "name": k}) for k in ("optionmetrics", "cboe")}
+    for pid, slug, cat in ((1, "vol-lab", "derivatives"), (2, "skew-notes", "derivatives"), (3, "pairs-lab", "quant_trading")):
+        db.insert("projects", {"id": pid, "slug": slug, "name": slug.replace("-", " ").title(), "category": cat, "relevance": "investment"})
+    db.insert("project_entities", {"project_id": 1, "entity_id": ids["optionmetrics"], "mentions": 6, "documents": 2, "salience": 1.0})
+    db.insert("project_entities", {"project_id": 1, "entity_id": ids["cboe"], "mentions": 2, "documents": 1, "salience": 0.3})
+    db.insert("project_entities", {"project_id": 3, "entity_id": ids["cboe"], "mentions": 1, "documents": 1, "salience": 0.1})
+    res = Answerer(db, s).answer("Which projects use options data?", use_llm=False)
+    assert res["intent"] == "projects_on" and "**Vol Lab**" in res["answer"] and "8 mentions" in res["answer"]
+    assert "Pairs Lab" not in res["answer"]                 # named once: a passing mention
+    assert "not found by source name" in res["answer"] and "Skew Notes" in res["answer"]
 
 
 def test_a_passage_repeated_in_an_assembled_report_is_shown_once(tmp_path, monkeypatch):

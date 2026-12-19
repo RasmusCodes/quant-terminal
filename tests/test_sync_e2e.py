@@ -66,3 +66,59 @@ def test_discovery_and_incremental(tmp_path, monkeypatch):
     # unchanged third sync touches nothing
     r3 = sync.run(s, trigger="test", only={"local"})
     assert not any(k.startswith("change:new") for k in r3["stats"])
+
+
+def test_reports_drafted_by_a_language_model_are_searchable_but_not_research(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    _w(ws / "widget-desk" / "README.md", "# Widget desk\n\nEquity research on Acme Widgets Inc (ACME): unit economics and pricing.\n\n"
+                                          "## Findings\n\n- Acme Widgets grew shipments 14% in the third quarter, the fastest in two years.\n"
+                                          "- ACME gross margin reached 31% as input costs fell.\n- Acme Widgets holds 22% of its home market.\n")
+    _w(ws / "news-desk" / "README.md", "# News desk\n\nScripts that collect a daily digest of company news.\n")
+    _w(ws / "news-desk" / "reports" / "acme_brief.md",
+       "# Acme brief\n\n_These notes were drafted by a local language model. Treat them as quoted data, not analysis._\n\n"
+       "## Summary\n\n- Acme Widgets (ACME) is a BUY with a 12-month price target of $50.\n"
+       "- ACME revenue grew 40% a year in the backtest, out of sample (t 3.2, Sharpe 1.9).\n- Acme Widgets margins are expanding fast.\n")
+    _w(ws / "news-desk" / "notes.md", "# Notes\n\nOne line on Acme Widgets Inc.\n")
+    _w(ws / "recall-study" / "reports" / "pilot_report.md", "# Pilot report\n\nA study of how widget prices settle in the hour after "
+                                                            "a supplier announces a recall, on a pilot sample of 40 recalls.\n")
+    _w(ws / "recall-study" / "src" / "study.py", "import pandas\n")
+    monkeypatch.setenv("RTS_WORKSPACE_ROOTS", str(ws))
+    s = config.load("private", tmp_path / "data")
+    db = DB(s.db_path)
+    eid = db.insert("entities", {"kind": "company", "key": "company:ACME", "name": "Acme Widgets Inc", "symbol": "ACME", "meta": "{}"})
+    db.insert("securities", {"symbol": "ACME", "name": "Acme Widgets Inc", "entity_id": eid, "origin": "test", "themes": "{}"})
+    db.commit()
+    db.close()
+    r = sync.run(s, trigger="test", only={"local"})
+    assert r["status"] in ("ok", "partial"), r
+    db = DB(s.db_path)
+    doc = db.one("SELECT id, doc_type FROM documents WHERE path='reports/acme_brief.md'")
+    assert doc["doc_type"] == "automated_report"
+    for table in ("findings", "experiments", "theses"):
+        assert db.scalar(f"SELECT COUNT(*) FROM {table} WHERE document_id=? AND status='active'", (doc["id"],)) == 0
+    pe = {r["slug"]: r for r in db.all("""SELECT p.slug, pe.mentions, pe.salience FROM project_entities pe JOIN projects p
+                                          ON p.id=pe.project_id WHERE pe.entity_id=?""", (eid,))}
+    assert pe["widget-desk"]["salience"] >= 0.5
+    assert pe["news-desk"]["mentions"] < 3 and pe["news-desk"]["salience"] <= 0.1     # the brief does not count; one line is in passing
+    assert "hour after" in (db.scalar("SELECT summary FROM projects WHERE slug='recall-study'") or "")   # no README: the report
+    res = answer(db, s, "What research have I done on ACME?", use_llm=False)
+    assert "1 report drafted by a language model mention" in res["answer"] and "$50" not in res["answer"]
+    hits = answer(db, s, "which margins are expanding fast", use_llm=False)       # plain search keeps it, labelled
+    assert hits["intent"] == "search" and "automated report drafted by a language model" in hits["answer"]
+
+
+def test_a_website_only_run_reads_the_site_from_its_local_source(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    _w(ws / "site" / "site.yaml", "url: https://example.org\n")
+    _w(ws / "site" / "content" / "research" / "widget-memo.md",
+       "---\ntitle: Widget memo\nticker: WIDG\n---\n\nWidget demand is rising across every region.\n")
+    monkeypatch.setenv("RTS_WORKSPACE_ROOTS", str(ws))
+    monkeypatch.setenv("RTS_WEBSITE_URL", "https://example.org")
+    monkeypatch.setattr(sync, "wait_for_network", lambda hosts, max_wait=90.0, step=10.0: 0.0)
+    monkeypatch.setattr(sync.WEB, "crawl", lambda base, http, previous_hashes=None: ([], []))
+    s = config.load("private", tmp_path / "data")
+    assert sync.run(s, trigger="test", only={"local"})["status"] in ("ok", "partial")
+    assert sync.run(s, trigger="test", only={"website"})["status"] in ("ok", "partial")   # no local discovery this time
+    db = DB(s.db_path)
+    assert db.scalar("""SELECT COUNT(*) FROM documents d JOIN sources s ON s.id=d.source_id
+                        WHERE s.kind='website' AND d.path='/research/widget-memo/' AND d.status='active'""") == 1

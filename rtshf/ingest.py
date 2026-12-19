@@ -20,6 +20,16 @@ from .textproc import FORMATS, Parsed, chunk_text, parse_file
 from .util import dumps, file_sha1, in_superseded_folder, loads, log, now_iso, read_text, sha1, superseded_by_version
 
 TEXT_DOC_TYPES_WITH_THESES = {"published_research", "memo", "report", "readme", "deck", "note", "paper", "essay", "doc", "notebook"}
+# A document that says a language model drafted it (an agent's news digest or summary of web pages) is kept and
+# searchable as 'automated_report', but none of its statements count as research: no findings, calls or results are
+# taken from it and its company mentions do not make a project cover a company. The note must sit near the top.
+AUTOMATED = re.compile(r"\b(?:drafted|written|generated|composed|produced|summari[sz]ed)\s+(?:automatically\s+)?by\s+(?:an?\s+)?"
+                       r"(?:local\s+|large\s+)?(?:language\s+model|LLM)s?\b", re.I)
+AUTOMATABLE_TYPES = {"report", "doc", "note", "technical_doc", "paper"}
+
+
+def is_automated(text: str | None) -> bool:
+    return bool(AUTOMATED.search((text or "")[:3000]))
 
 
 @dataclass
@@ -229,7 +239,15 @@ def extract_from_text_doc(ctx: Ctx, *, doc_id: int, project_id: int | None, sour
                           superseded: bool = False) -> None:
     db = ctx.db
     doc_key = f"{source_key}|{rel}"
+    if doc_type == "automated_report":
+        # drafted by a language model: searchable, never research (statements extracted under older rules are retired)
+        db.execute("UPDATE theses SET status='removed', last_seen=? WHERE document_id=? AND status IN ('active','superseded')",
+                   (now_iso(), doc_id))
+        finalize_document(db, doc_id)
+        return
     counts = (loads(db.scalar("SELECT meta FROM documents WHERE id=?", (doc_id,)), {}) or {}).get("companies") or {}
+    # a statement first read now from content that did not change (new extraction rules) is as old as the document
+    first_seen = now_iso() if ctx.record else (db.scalar("SELECT first_seen FROM documents WHERE id=?", (doc_id,)) or now_iso())
     # findings (a statement that names no company inherits the document's main company, marked in the rule)
     doc_company = symbol_hint or dominant_symbol(counts, min_mentions=3, share=0.5)
     for f in F.extract(chunks, doc_type, facts=facts):
@@ -248,7 +266,7 @@ def extract_from_text_doc(ctx: Ctx, *, doc_id: int, project_id: int | None, sour
         if db.one("SELECT 1 FROM findings WHERE fingerprint=?", (fp,)):
             db.upsert("findings", row, ["fingerprint"])
         else:
-            row["first_seen"] = now_iso()
+            row["first_seen"] = first_seen
             db.insert("findings", row)
             ctx.stats["findings_new"] += 1
     # theses: a structured call (front matter / research sheet) first, else an explicit call in the owner's own outputs
@@ -328,6 +346,7 @@ def store_experiment(ctx: Ctx, e: X.Experiment, project_id, doc_id, doc_key: str
         flags.append({"flag": "in_sample_only", "status": "possible", "detail": "No out-of-sample/walk-forward/holdout language found."})
     sig = {k: e.metrics[k] for k in ("t_stat", "p_value") if k in e.metrics}
     row = {"fingerprint": fp, "project_id": project_id, "document_id": doc_id, "name": e.name[:300], "hypothesis": e.hypothesis,
+           "statement": (e.extra or {}).get("statement") or None,
            "result_kind": ctxd.get("result_kind"), "datasets": None, "periods": dumps(ctxd.get("periods") or []),
            "oos": int(explicit_oos), "costs": ctxd.get("costs"), "significance": dumps(sig), "verdict": e.verdict,
            "metrics": dumps(e.metrics), "limitations": ctxd.get("limitations"),
@@ -426,6 +445,8 @@ def _ingest_doc(ctx: Ctx, source, project_id, root: Path, e: FileEntry, h: str, 
     p = root / e.rel
     parsed, structure = parse_file(p, e.fmt)
     doc_type, superseded = classify_doc(e.rel, e.fmt, parsed.title)
+    if doc_type in AUTOMATABLE_TYPES and is_automated(parsed.text):
+        doc_type = "automated_report"
     modified = dt.datetime.fromtimestamp(e.mtime, dt.timezone.utc).replace(microsecond=0).isoformat()
     if not parsed.date:
         parsed.date = modified[:10]

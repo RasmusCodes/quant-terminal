@@ -7,7 +7,7 @@ only from stored records and passages, each cited with its source. Missing evide
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from . import llm
 from .db import DB
@@ -48,6 +48,27 @@ AUTHOR_INVALID = re.compile(r"\binvalid(?:ated)?\b|\b(?:superseded|discarded|ret
 # the author's own statement that a result missed the bar it was tested against
 AUTHOR_FAILED = re.compile(r"\bshort of (?:the |its |a )?(?:pre-?registered|threshold|bar|cut-?off|hurdle|required)|"
                            r"\b(?:does|did) not (?:clear|pass|survive|meet)\b|\bfail(?:s|ed)? (?:the|its) (?:pre-?registered|threshold|test|bar)", re.I)
+# the result's own words (its sentence or label, or the verdict its file states) say it did not work
+NO_RESULT = re.compile(r"\bno[- ]edge\b|\bnot a finding\b|\bfor completeness only\b|\binsufficient\b|\bfragile\b|\b(?:lost|loses)\b|"
+                       r"\bnot supported\b|\bno better than\b|\b(?:does|did) not (?:beat|work|predict)\b|\bfails? to (?:beat|predict)\b|"
+                       r"\b(?:disappears?|vanish(?:es|ed)?)\b", re.I)
+# verdict labels meaning 'no result': normalised hypothesis verdicts and validators' labels ('no-edge', 'insufficient')
+FAILED_VERDICT = re.compile(r"^\s*(?:rejected|not supported|no[- ]edge|insufficient|fragile|failed|does not hold)\b", re.I)
+INVALID_VERDICT = re.compile(r"^\s*invalid\b", re.I)
+PLACEBO = re.compile(r"\bplacebo\b", re.I)          # a control row: significant means something is wrong, not a forecast
+# words of a trading rule's profit and loss: there a negative t-statistic is a loss, not a predictive relationship (a
+# negative coefficient on returns, 'predicts lower returns (t -3.1)', is a forecast and stays)
+PNL_WORDS = re.compile(r"\b(?:nets?|earns?|earned|profits?|p&l|pnl|per trade|cents per|alpha)\b", re.I)
+RETURN_KEYS = ("alpha", "ann_return", "cagr", "total_return", "pnl", "sharpe")
+# statistics that identify a result: two rows stating the same one (and agreeing on the rest) are copies of one result
+RESULT_STATS = {"alpha", "ann_return", "cagr", "total_return", "pnl", "sharpe", "t_stat", "p_value", "ic", "ir", "hit_rate", "r2",
+                "brier"}
+MIN_OBS = 10            # a t-statistic from fewer observations is no evidence that a forecast works
+# 'options data', 'order book data': every data source of that kind in the taxonomy
+DATA_KIND = re.compile(r"\b(options?|order[- ]book|crypto|macro|filings?|fundamentals?|prediction[- ]markets?|procurement|trade|"
+                       r"aviation|energy|credit|rates|fx|factors?|sports|hiring)\s+data\b", re.I)
+KIND_OF = {"option": "options", "order_book": "order_book", "filing": "filings", "fundamental": "fundamentals",
+           "prediction_market": "prediction_markets", "factor": "factors"}
 # first words of company names that name many things, never one company in a question
 GENERIC_FIRST = {"advanced", "american", "applied", "bank", "capital", "china", "cloud", "credit", "data", "digital", "eastern",
                  "energy", "first", "general", "global", "international", "micro", "national", "new", "northern", "power",
@@ -58,6 +79,11 @@ def _ev(kind, text, **kw) -> dict:
     d = {"kind": kind, "text": text}
     d.update({k: v for k, v in kw.items() if v is not None})
     return d
+
+
+def _auto_tag(psg: dict) -> str:
+    """A passage from a report drafted by a language model says so next to its text."""
+    return " _(automated report drafted by a language model, not your analysis)_" if psg.get("doc_type") == "automated_report" else ""
 
 
 class Answerer:
@@ -108,7 +134,13 @@ class Answerer:
         for p in self.db.all("SELECT id, slug, name FROM projects"):
             if re.search(r"\b" + re.escape(p["slug"].replace("-", " ")) + r"\b", q.lower().replace("-", " ")):
                 projects.append(p["id"])
-        return {"companies": companies, "themes": themes, "projects": projects}
+        data = list(self.tax.find_data_sources(q))
+        km = DATA_KIND.search(q)
+        if km:
+            kind = re.sub(r"[- ]", "_", km.group(1).lower())
+            kind = KIND_OF.get(kind, kind)
+            data += [k for k, v in self.tax.data_sources.items() if v.get("kind") == kind and k not in data]
+        return {"companies": companies, "themes": themes, "projects": projects, "data_sources": data}
 
     def route(self, q: str, ents: dict) -> str:
         for name, rx in INTENTS:
@@ -120,7 +152,7 @@ class Answerer:
                 continue
             if name == "company" and not ents["companies"]:
                 continue
-            if name == "projects_on" and not (ents["themes"] or ents["companies"]):
+            if name == "projects_on" and not (ents["themes"] or ents["companies"] or ents.get("data_sources")):
                 continue
             if name == "exposure" and not (ents["themes"] or ents["companies"]):
                 continue
@@ -151,22 +183,29 @@ class Answerer:
         return res
 
     # ------------------------------------------------------------------ helpers
-    def _findings(self, where: str, params: list, limit: int = 30) -> list[dict]:
+    def _findings(self, where: str, params: list, limit: int = 30, current_only: bool = True) -> list[dict]:
+        """Findings from current documents: an archived or older version of a document (superseded) is left out unless
+        current_only is False; reports drafted by a language model never count."""
+        cur = " AND COALESCE(d.superseded, 0)=0" if current_only else ""
         rows = self.db.all(f"""SELECT f.*, p.slug, p.name AS pname, d.title, d.url, d.path, d.doc_type, d.date, d.visibility
                                FROM findings f JOIN documents d ON d.id=f.document_id LEFT JOIN projects p ON p.id=f.project_id
-                               WHERE f.status='active' AND d.status='active' AND {where}
-                               ORDER BY f.importance DESC LIMIT ?""", params + [limit])
+                               WHERE f.status='active' AND d.status='active' AND COALESCE(d.doc_type,'') != 'automated_report'{cur}
+                               AND {where} ORDER BY f.importance DESC LIMIT ?""", params + [limit])
         return [_ev("finding", r["text"], claim_type=r["claim_type"], evidence_kind=r["evidence_kind"], project=r["slug"],
                     title=r["title"], url=r["url"], path=r["path"], line=r["line"], date=r["date"], polarity=r["polarity"],
-                    importance=r["importance"], id=r["id"], visibility=r["visibility"]) for r in rows]
+                    importance=r["importance"], id=r["id"], visibility=r["visibility"], document_id=r["document_id"]) for r in rows]
 
-    def _passages(self, q: str, limit: int = 8, **kw) -> list[dict]:
+    def _passages(self, q: str, limit: int = 8, research_only: bool = False, **kw) -> list[dict]:
+        """Search passages. research_only leaves out reports drafted by a language model (a dossier names them in a line
+        of their own); plain search keeps them, labelled."""
         out = []
-        for h in self.searcher.search(q, limit=limit, **kw):
+        for h in self.searcher.search(q, limit=limit + (8 if research_only else 0), **kw):
+            if research_only and h.get("doc_type") == "automated_report":
+                continue
             out.append(_ev("passage", truncate(h["text"].replace("\n", " "), 600), project=h["project"], title=h["title"],
                            heading=h["heading"], url=h["url"], path=h["path"], line=h["line_start"], date=h["date"],
-                           score=h["score"], visibility=h["visibility"]))
-        return out
+                           score=h["score"], visibility=h["visibility"], doc_type=h.get("doc_type")))
+        return out[:limit]
 
     def _entity_ids(self, keys: list[str]) -> set[int]:
         return {r[0] for r in self.db.all(f"SELECT id FROM entities WHERE key IN ({','.join('?' * len(keys))})", keys)} if keys else set()
@@ -198,6 +237,102 @@ class Answerer:
         evidence.append(item)
         return f"[{len(evidence)}]"
 
+    @staticmethod
+    def _outcome(r, m: dict) -> str | None:
+        """Why a result is no evidence that something works, from its own words, the verdict its file or author states and
+        its numbers: 'invalid', 'failed', 'placebo', 'few' (observations), 'loss'; None when it can be ranked."""
+        name = r["name"] or ""
+        words = f"{name} {r['statement'] or ''} {r['verdict'] or ''}"
+        if AUTHOR_INVALID.search(name) or INVALID_VERDICT.search(r["verdict"] or ""):
+            return "invalid"
+        if FAILED_VERDICT.search(r["verdict"] or "") or NO_RESULT.search(words) or AUTHOR_FAILED.search(words):
+            return "failed"
+        if PLACEBO.search(name):
+            return "placebo"
+        n = m.get("n_obs")
+        if isinstance(n, (int, float)) and n < MIN_OBS:
+            return "few"
+        ret = next((m[k] for k in RETURN_KEYS if isinstance(m.get(k), (int, float))), None)
+        t = m.get("t_stat")
+        if (ret is not None and ret < 0) or (ret is None and isinstance(t, (int, float)) and t < 0 and PNL_WORDS.search(words)):
+            return "loss"
+        return None
+
+    def _result_outcome(self, copies, m: dict) -> str | None:
+        """_outcome of a result from all its copies: an author's 'invalid' or 'did not work' in one copy holds for all."""
+        found = {self._outcome(r, m) for r in copies} - {None}
+        return next((w for w in ("invalid", "failed", "placebo", "few", "loss") if w in found), None)
+
+    @staticmethod
+    def _significant(m: dict) -> tuple[bool, bool]:
+        """(significant, borderline). A stated t-statistic decides: a p-value next to a small t is usually about something
+        else (the gap between two strategies), not the result itself; without a t, p < 0.05 (0.10 borderline)."""
+        t, p = m.get("t_stat"), m.get("p_value")
+        if isinstance(t, (int, float)):
+            return abs(t) >= 2, 1.5 <= abs(t) < 2
+        return (p is not None and p < 0.05), (p is not None and 0.05 <= p < 0.10)
+
+    @staticmethod
+    def _results(rows) -> list[tuple]:
+        """Experiment rows grouped into results: (row shown, statistics of all copies, copies). One result is often written
+        to several files (a README summary and its report, a report table and the CSV it prints). Two rows of a project
+        are copies when every number they share agrees (to 3 significant digits), one of them is a result statistic
+        (not just a sample size), and they share three numbers, or two when one row states no number the other lacks,
+        or they state the same single number. The copies' statistics are pooled (a p-value from one, the result's own
+        t-statistic from another); the row shown is an out-of-sample copy, else the fullest."""
+        def numbers(m):
+            return {k: f"{v:.3g}" for k, v in m.items() if isinstance(v, (int, float)) and not isinstance(v, bool) and k != "n_obs"}
+        groups: list = []                       # [pooled numbers, [(row, metrics)]]
+        index: dict = defaultdict(set)          # (project, metric, value) -> groups holding it
+        for r, m in sorted(((r, loads(r["metrics"], {}) or {}) for r in rows), key=lambda x: -len(x[1])):
+            s = numbers(m)
+            shared = Counter(g for k, v in s.items() for g in index[(r["project_id"], k, v)])
+            home = None
+            for g, n in shared.most_common():
+                pooled = groups[g][0]
+                if any(pooled.get(k, v) != v for k, v in s.items()):
+                    continue                    # a shared metric with another value: a different result
+                if not any(k in RESULT_STATS and pooled.get(k) == v for k, v in s.items()):
+                    continue
+                if n >= 3 or (n >= 2 and n == len(s)) or n == len(s) == len(pooled):
+                    home = g
+                    break
+            if home is None:
+                groups.append([dict(s), []])
+                home = len(groups) - 1
+            groups[home][1].append((r, m))
+            for k, v in s.items():
+                groups[home][0].setdefault(k, v)
+                index[(r["project_id"], k, v)].add(home)
+        out = []
+        for _, copies in groups:
+            pooled: dict = {}
+            for _, m in copies:
+                for k, v in m.items():
+                    pooled.setdefault(k, v)
+            shown = max(copies, key=lambda c: (c[0]["oos"] or 0, len(c[1])))[0]
+            out.append((shown, pooled, [r for r, _ in copies]))
+        return out
+
+    def _outdated_docs(self, sym: str) -> set[int]:
+        """Documents whose call on sym has been replaced by a later one: their arguments argue for an old call."""
+        rows = self.db.all("""SELECT document_id, MAX(status='active') AS live FROM theses WHERE symbol=? AND document_id IS NOT NULL
+                              AND status IN ('active','superseded') GROUP BY document_id""", (sym,))
+        return {r[0] for r in rows if not r[1]}
+
+    def _automated_line(self, eid: int | None) -> str | None:
+        """Reports drafted by a language model that mention the entity: counted and named, never used as evidence."""
+        if not eid:
+            return None
+        rows = self.db.all("""SELECT d.title, d.date FROM documents d WHERE d.status='active' AND d.doc_type='automated_report'
+                              AND d.id IN (SELECT document_id FROM mentions WHERE entity_id=?) ORDER BY COALESCE(d.date,'') DESC""", (eid,))
+        if not rows:
+            return None
+        last = rows[0]
+        return (f"\n_Automated reports_: {len(rows)} report{'s' if len(rows) != 1 else ''} drafted by a language model mention it "
+                f"(latest: {truncate(last['title'] or 'untitled', 90)}{', ' + last['date'] if last['date'] else ''}). The reports say so "
+                "themselves; they are not your analysis and nothing in them is used as evidence here.")
+
     # ------------------------------------------------------------------ handlers
     def h_company(self, q, ents):
         sym = ents["companies"][0]
@@ -223,9 +358,26 @@ class Answerer:
         theses = self._theses(sym)
         if theses:
             lines.append("\n**Theses**")
-            for t in theses[:4]:
-                lines.append("- " + self._thesis_line(t) + " " + self._cite(ev, _ev("thesis", self._thesis_line(t), project=t["slug"],
-                             title=t["title"], url=t["url"], path=t["path"], id=t["id"], claim_type="research_claim")))
+            calls: dict = {}                    # one line per call: the same call stated in several documents is one call
+            for t in theses:
+                if t["status"] == "active":
+                    calls.setdefault((t["project_id"], t["stance"]), []).append(t)
+            for group in calls.values():
+                t = group[0]                    # the most complete statement (_theses orders them)
+                docs = len({x["document_id"] for x in group})
+                lines.append("- " + self._thesis_line(t) + (f"; stated in {docs} documents" if docs > 1 else "") + " "
+                             + self._cite(ev, _ev("thesis", self._thesis_line(t), project=t["slug"], title=t["title"], url=t["url"],
+                                                  path=t["path"], id=t["id"], claim_type="research_claim")))
+            shown = {(t["rating"], t["target_price"]) for g in calls.values() for t in g}
+            earlier = []
+            for t in sorted((t for t in theses if t["status"] == "superseded"), key=lambda t: t["thesis_date"] or "", reverse=True):
+                if (t["rating"], t["target_price"]) not in shown:
+                    shown.add((t["rating"], t["target_price"]))
+                    earlier.append(t)
+            for t in earlier[:2]:
+                lines.append("- Earlier call, replaced: " + self._thesis_line(t) + " "
+                             + self._cite(ev, _ev("thesis", self._thesis_line(t), project=t["slug"], title=t["title"], url=t["url"],
+                                                  path=t["path"], id=t["id"], claim_type="research_claim")))
         models = self.db.all("SELECT m.*, p.slug FROM financial_models m LEFT JOIN projects p ON p.id=m.project_id WHERE m.symbol=?", (sym,))
         if models:
             lines.append("\n**Models**")
@@ -233,11 +385,15 @@ class Answerer:
                 outs = ", ".join(f"{o['label']}: {o['value']:g}" for o in (loads(m["outputs"], []) or [])[:4])
                 lines.append(f"- {m['name']} ({m['model_type']}, {m['slug']}) {outs} " + self._cite(ev, _ev("model", f"{m['name']}: {outs}",
                              project=m["slug"], path=m["path"], claim_type="model_estimate")))
-        fnd = self._findings("f.entities LIKE ?", [f'%"{sym}"%'], 12)
+        outdated = self._outdated_docs(sym)
+        fnd = [f for f in self._findings("f.entities LIKE ?", [f'%"{sym}"%'], 24) if f.get("document_id") not in outdated]
         if fnd:
             lines.append("\n**Key findings**")
             for f in fnd[:8]:
                 lines.append(f"- {truncate(f['text'], 240)} _({CLAIM_LABEL[f['claim_type']]})_ " + self._cite(ev, f))
+        auto = self._automated_line(eid)
+        if auto:
+            lines.append(auto)
         sigs = self.db.all("SELECT * FROM signals WHERE instrument=? AND active=1", (sym,))
         if sigs:
             lines.append("\n**Signals**: " + "; ".join(f"{s['strategy_id']} dir {s['direction']:+d}" + (f" exp {s['expected_return'] * 100:+.1f}%" if s["expected_return"] is not None else "")
@@ -252,7 +408,7 @@ class Answerer:
         if held:
             lines.append("\n**Held in**: " + ", ".join(sorted(set(held))))
         if len(ev) < 6:
-            for psg in self._passages(f"{name} {sym}", 6, entity_ids={eid} if eid else None):
+            for psg in self._passages(f"{name} {sym}", 6, research_only=True, entity_ids={eid} if eid else None):
                 lines.append(f"- {truncate(psg['text'], 200)} " + self._cite(ev, psg))
         return {"answer": "\n".join(lines), "evidence": ev}
 
@@ -268,8 +424,12 @@ class Answerer:
         if projs:
             lines.append(f"\n**Projects that research it** ({len(projs)}): " + ", ".join(f"{p['name']} ({p['m']})" for p in projs[:12]))
         syms = [r[0] for r in self.db.all("SELECT symbol, themes FROM securities") if any(k in (loads(r[1], {}) or {}) for k in keys)]
-        theses = [t for s in syms for t in self.db.all("""SELECT t.*, p.slug, d.title, d.url, d.path FROM theses t LEFT JOIN projects p ON p.id=t.project_id
-                                                           LEFT JOIN documents d ON d.id=t.document_id WHERE t.symbol=? AND t.status='active'""", (s,))]
+        theses, seen = [], set()
+        for s in syms:                          # one line per call: a call restated in several documents of a project is one call
+            for t in self._theses(s):
+                if t["status"] == "active" and (s, t["project_id"], t["stance"]) not in seen:
+                    seen.add((s, t["project_id"], t["stance"]))
+                    theses.append(t)
         if theses:
             lines.append("\n**Your active calls on exposed companies**")
             for t in theses[:10]:
@@ -295,12 +455,44 @@ class Answerer:
             for f in claims[:5]:
                 lines.append(f"- {truncate(f['text'], 200)} _({f['project']})_ " + self._cite(ev, f))
         if len(ev) < 5:
-            for psg in self._passages(q, 6, entity_ids=tids):
+            for psg in self._passages(q, 6, research_only=True, entity_ids=tids):
                 lines.append(f"- {truncate(psg['text'], 200)} " + self._cite(ev, psg))
         return {"answer": "\n".join(lines), "evidence": ev}
 
+    def h_data_sources(self, q, ents):
+        keys = ents["data_sources"]
+        labels = [self.tax.data_sources.get(k, {}).get("label", k) for k in keys]
+        ids = self._entity_ids([f"data:{k}" for k in keys])
+        rows = self.db.all(f"""SELECT p.id, p.slug, p.name, p.category, SUM(pe.mentions) m FROM project_entities pe
+                               JOIN projects p ON p.id=pe.project_id WHERE pe.entity_id IN ({','.join('?' * len(ids)) or "''"})
+                               AND COALESCE(p.relevance,'') IN ('investment','pending','publication')
+                               GROUP BY p.id HAVING m >= 2 ORDER BY m DESC""", list(ids))
+        ev, lines = [], [f"Projects whose documents or code name **{', '.join(labels)}**, by number of mentions:"]
+        for r in rows[:15]:
+            psg = self._passages(" ".join(labels), 1, research_only=True, project_ids={r["id"]}, entity_ids=ids)
+            cite = self._cite(ev, psg[0]) if psg else self._cite(ev, _ev("project", f"{r['name']} names {', '.join(labels)} "
+                                                                          f"{r['m']} times", project=r["slug"], claim_type="observed_fact"))
+            lines.append(f"- **{r['name']}** ({self.tax.category_label(r['category'])}): {r['m']} mentions {cite}")
+            if psg:
+                lines.append(f"  > {truncate(psg[0]['text'], 200)}")
+        if not rows:
+            lines.append("None found.")
+        notes = ["Only the sources named in the taxonomy are counted (config/taxonomy.yaml, data_sources); a project that takes "
+                 "the same kind of data from a feed not listed there is not found this way."]
+        kinds = {self.tax.data_sources.get(k, {}).get("kind") for k in keys}
+        if "options" in kinds:
+            listed = {r["id"] for r in rows}
+            deriv = [r for r in self.db.all("""SELECT id, name FROM projects WHERE category='derivatives' AND relevance='investment'
+                                              ORDER BY name""") if r["id"] not in listed]
+            if deriv:
+                lines.append("\nDerivatives projects not found by source name (they may take option prices from another feed): "
+                             + ", ".join(r["name"] for r in deriv[:12]))
+        return {"answer": "\n".join(lines), "evidence": ev, "notes": notes}
+
     def h_projects_on(self, q, ents):
         ev, lines = [], []
+        if ents.get("data_sources") and (DATA_KIND.search(q) or not (ents["themes"] or ents["companies"])):
+            return self.h_data_sources(q, ents)
         if ents["themes"]:
             keys = THEME_EXPAND.get(ents["themes"][0], [ents["themes"][0]])
             tids = self._entity_ids([f"theme:{k}" for k in keys])
@@ -310,7 +502,7 @@ class Answerer:
                                    GROUP BY p.id HAVING m >= 5 ORDER BY m DESC""", list(tids))
             lines.append(f"Projects whose documents discuss **{self.tax.theme_label(ents['themes'][0])}**, by number of mentions:")
             for r in rows[:15]:
-                psg = self._passages(q, 1, project_ids={r["id"]}, entity_ids=tids)
+                psg = self._passages(q, 1, research_only=True, project_ids={r["id"]}, entity_ids=tids)
                 cite = self._cite(ev, psg[0]) if psg else ""
                 lines.append(f"- **{r['name']}** ({self.tax.category_label(r['category'])}): {r['m']} mentions in {r['d']} documents {cite}")
                 if psg:
@@ -327,7 +519,7 @@ class Answerer:
         ev, lines = [], []
         if not theses:
             return {"answer": f"No thesis on {sym} was found (no document states a call on it). Research mentioning {sym}:",
-                    "evidence": self._passages(f"{sym} thesis", 8)}
+                    "evidence": self._passages(f"{sym} thesis", 8, research_only=True)}
         t = theses[0]
         lines.append(f"**{sym} thesis**: " + self._thesis_line(t) + " " + self._cite(ev, _ev("thesis", self._thesis_line(t), project=t["slug"],
                      title=t["title"], url=t["url"], path=t["path"], id=t["id"], claim_type="research_claim")))
@@ -343,8 +535,10 @@ class Answerer:
                 lines.append(f"- {truncate(a, 220)} _(argument as written)_ " + self._cite(ev, _ev("argument", a, project=t["slug"], title=t["title"],
                              url=t["url"], path=t["path"], claim_type="research_claim")))
         sign = -1 if t["stance"] == "short" else 1
+        outdated = self._outdated_docs(sym)     # documents arguing for a call that has been replaced
         corr = [f for f in self._findings("f.entities LIKE ? AND f.document_id != ? AND f.claim_type != 'research_claim'",
-                                          [f'%"{sym}"%', t["document_id"]], 40) if (f.get("polarity") or 0) * sign > 0.2]
+                                          [f'%"{sym}"%', t["document_id"]], 60)
+                if (f.get("polarity") or 0) * sign > 0.2 and f.get("document_id") not in outdated]
         if corr:
             lines.append("\n**Corroborating evidence from other documents**")
             for f in corr[:6]:
@@ -369,7 +563,11 @@ class Answerer:
             for r in risks[:6]:
                 lines.append(f"- {truncate(r, 220)} " + self._cite(ev, _ev("risk", r, project=t["slug"], title=t["title"], url=t["url"],
                              path=t["path"], claim_type="research_claim")))
-        contra = [f for f in self._findings("f.entities LIKE ?", [f'%"{sym}"%'], 80) if (f.get("polarity") or 0) * sign < -0.2]
+        # findings from current documents only: an archived version, or a document whose call has been replaced, argues
+        # against the old call rather than the current one
+        outdated = self._outdated_docs(sym)
+        contra = [f for f in self._findings("f.entities LIKE ?", [f'%"{sym}"%'], 120)
+                  if (f.get("polarity") or 0) * sign < -0.2 and f.get("document_id") not in outdated]
         other = [f for f in contra if f.get("path") != t["path"]]
         same = [f for f in contra if f.get("path") == t["path"]]
         if other:
@@ -380,43 +578,47 @@ class Answerer:
             lines.append("\n**Counter-points inside the thesis document**")
             for f in same[:5]:
                 lines.append(f"- {truncate(f['text'], 220)} _({CLAIM_LABEL[f['claim_type']]})_ " + self._cite(ev, f))
-        alerts = self.db.all("SELECT title, detail FROM alerts WHERE subjects LIKE ? AND status != 'dismissed' ORDER BY id DESC LIMIT 4",
-                             (f'%"{sym}"%',))
-        for a in alerts:
-            lines.append(f"\n_Assistant alert:_ {a['title']}")
+        titles = []                             # open alerts only: a resolved alert is about something already settled
+        for a in self.db.all("SELECT title FROM alerts WHERE subjects LIKE ? AND status IN ('new','seen') ORDER BY id DESC",
+                             (f'%"{sym}"%',)):
+            if a["title"] not in titles:
+                titles.append(a["title"])
+        for title in titles[:4]:
+            lines.append(f"\n_Open assistant alert:_ {title}")
         res = {"answer": "\n".join(lines), "evidence": ev}
         res["notes"] = ["'Points the other way' uses a finance sentiment lexicon on each statement relative to the stance; read the sources."]
+        if outdated:
+            res["notes"].append(f"Findings from {len(outdated)} document(s) whose call on {sym} was replaced by a later one were left out.")
         return res
 
     def h_oos_alpha(self, q, ents):
         rows = self.db.all("""SELECT e.*, p.slug, p.name AS pname, d.url, d.path, d.title FROM experiments e
                               LEFT JOIN projects p ON p.id=e.project_id LEFT JOIN documents d ON d.id=e.document_id
                               WHERE e.status='active' AND p.relevance='investment'""")
-        passing, near, failing, untested, invalid, seen = [], [], [], 0, 0, set()
-        for r in sorted(rows, key=lambda r: -(r["oos"] or 0)):      # of two copies of one result, keep the out-of-sample one
-            m = loads(r["metrics"], {}) or {}
-            if not any(k in m for k in ("alpha", "sharpe", "ann_return", "cagr", "ic", "ir")):
-                continue
-            if AUTHOR_INVALID.search(r["name"] or ""):
+        passing, near, failing, untested, invalid, placebo = [], [], [], 0, 0, 0
+        returns = [r for r in rows if any(k in (loads(r["metrics"], {}) or {}) for k in ("alpha", "sharpe", "ann_return", "cagr", "ic", "ir"))]
+        # one result written to several files (a README summary and its report, a table and its CSV) counts once
+        for r, m, copies in self._results(returns):
+            why = self._result_outcome(copies, m)
+            if why == "invalid":
                 invalid += 1                # the author marked this result as not to be used: it is no evidence either way
                 continue
-            same = (r["project_id"], tuple(sorted((k, f"{v:.3g}") for k, v in m.items() if isinstance(v, (int, float)))))
-            if same in seen:
-                continue                    # one result written to two files (a report sentence and its results table)
-            seen.add(same)
-            flags = {f["flag"] for f in (loads(r["flags"], []) or []) if f.get("status") in ("possible", "detected")}
-            t = abs(m.get("t_stat", 0) or 0)
-            p = m.get("p_value")
-            sig = t >= 2 or (p is not None and p < 0.05)
-            weak = (1.5 <= t < 2) or (p is not None and 0.05 <= p < 0.10)
-            item = (r, m, flags)
+            if why == "placebo":
+                placebo += 1                # a control row, not a strategy
+                continue
+            flags = {f["flag"] for c in copies for f in (loads(c["flags"], []) or []) if f.get("status") in ("possible", "detected")}
+            if why == "few":
+                flags.add(f"fewer than {MIN_OBS} observations")
+            sig, weak = self._significant(m)
+            costs = "stated" if any(c["costs"] == "stated" for c in copies) else r["costs"]
+            item = (r, m, flags, costs)
             if not r["oos"]:
                 untested += 1
                 continue
             positive = (m.get("alpha", 0) or 0) > 0 or (m.get("sharpe", 0) or 0) > 0 or (m.get("ic", 0) or 0) > 0 or (m.get("ann_return", 0) or 0) > 0
-            if AUTHOR_FAILED.search(r["name"] or ""):
-                failing.append(item)        # the author's own bar was not met ('just short of the pre-registered t >= 2.5')
-            elif sig and positive and not ({"synthetic_data", "holdout_reuse"} & flags) and r["costs"] in ("stated", "mixed"):
+            if why in ("failed", "loss"):
+                failing.append(item)        # its own words or verdict say it did not work ('no edge', 'just short of the bar')
+            elif sig and positive and why is None and not ({"synthetic_data", "holdout_reuse"} & flags) and costs in ("stated", "mixed"):
                 passing.append(item)
             elif (sig or weak) and positive:
                 near.append(item)
@@ -428,27 +630,30 @@ class Answerer:
                      f"{len(near)} are borderline or lack a cost statement; {len(failing)} out-of-sample tests were negative or rejected; "
                      f"{untested} return results have no out-of-sample language.")
 
-        def fmt(r, m, flags):
+        def fmt(r, m, flags, costs):
             ms = ", ".join(f"{k} {v:g}" for k, v in m.items() if k in ("alpha", "sharpe", "t_stat", "p_value", "ic", "ann_return"))
-            return f"{r['pname']}: {truncate(r['name'], 140)} [{ms}] costs {r['costs'] or 'not stated'}" + (f"; flags: {', '.join(sorted(flags))}" if flags else "")
+            return f"{r['pname']}: {truncate(r['name'], 140)} [{ms}] costs {costs or 'not stated'}" + (f"; flags: {', '.join(sorted(flags))}" if flags else "")
         if passing:
             lines.append("\n**Passing**")
-            for r, m, fl in sorted(passing, key=lambda x: -abs(x[1].get("t_stat", 0) or 0))[:10]:
-                lines.append("- " + fmt(r, m, fl) + " " + self._cite(ev, _ev("experiment", fmt(r, m, fl), project=r["slug"], title=r["title"],
+            for r, m, fl, co in sorted(passing, key=lambda x: -abs(x[1].get("t_stat", 0) or 0))[:10]:
+                lines.append("- " + fmt(r, m, fl, co) + " " + self._cite(ev, _ev("experiment", fmt(r, m, fl, co), project=r["slug"], title=r["title"],
                              url=r["url"], path=r["path"] or r["location"], line=r["line"], claim_type="model_estimate", id=r["id"])))
         if near:
             lines.append("\n**Borderline / incomplete**")
-            for r, m, fl in near[:8]:
-                lines.append("- " + fmt(r, m, fl) + " " + self._cite(ev, _ev("experiment", fmt(r, m, fl), project=r["slug"], title=r["title"],
+            for r, m, fl, co in near[:8]:
+                lines.append("- " + fmt(r, m, fl, co) + " " + self._cite(ev, _ev("experiment", fmt(r, m, fl, co), project=r["slug"], title=r["title"],
                              url=r["url"], path=r["path"] or r["location"], line=r["line"], claim_type="model_estimate", id=r["id"])))
         if failing:
-            lines.append("\n**Tested out-of-sample and did not hold**: " + ", ".join(sorted({r['pname'] for r, _, _ in failing})))
+            lines.append("\n**Tested out-of-sample and did not hold**: " + ", ".join(sorted({x[0]['pname'] for x in failing})))
         res = {"answer": "\n".join(lines), "evidence": ev}
         res["notes"] = ["Experiments and their out-of-sample/cost labels are extracted automatically from reports and result files; "
-                        "a 'passing' label means the text and numbers meet the rule (t >= 2 or p < 0.05, costs stated, no red flag), "
-                        "not that the result is independently replicated or survives the project's own multiple-testing correction."]
+                        "a 'passing' label means the text and numbers meet the rule (t >= 2, or p < 0.05 where no t-statistic is "
+                        "stated; costs stated; no red flag), not that the result is independently replicated or survives the "
+                        "project's own multiple-testing correction. One result written to several files counts once."]
         if invalid:
             res["notes"].append(f"{invalid} results their author marked invalid (or produced by a bug the author named) were left out.")
+        if placebo:
+            res["notes"].append(f"{placebo} placebo (control) rows were left out.")
         res["notes"] += self._superseded_note()
         return res
 
@@ -518,22 +723,22 @@ class Answerer:
     def h_predictive(self, q, ents):
         rows = self.db.all("""SELECT e.*, p.slug, p.name AS pname, d.url, d.path, d.title FROM experiments e LEFT JOIN projects p ON p.id=e.project_id
                               LEFT JOIN documents d ON d.id=e.document_id WHERE e.status='active' AND p.relevance='investment'""")
-        scored, dropped, invalid = [], 0, 0
-        for r in rows:
-            m = loads(r["metrics"], {}) or {}
+        scored, dropped, left = [], 0, defaultdict(int)
+        for r, m, copies in self._results(rows):       # one result written to several files counts once
             t = abs(m.get("t_stat", 0) or 0)
-            p = m.get("p_value")
             name = (r["name"] or "").lower()
-            if AUTHOR_INVALID.search(name) or r["verdict"] == "rejected":
-                invalid += 1                # the author marked this result as not to be used, or rejected the hypothesis
-                continue
-            if t > 25:                      # beyond what a predictive test in these projects produces: a parse slip or a level regression
-                dropped += 1
+            sig, _ = self._significant(m)
+            strength = max(min(t, 12), 2.0 if sig else 0, min(abs(m.get("ic", 0) or 0), 0.3) * 30)
+            if strength < 2.0:              # not significant: not a predictive result worth ranking
                 continue
             if r["oos"] and (m.get("r2") is not None and m["r2"] < 0):
                 continue                    # a negative out-of-sample R² is a failed forecast whatever the in-sample p-value says
-            strength = max(min(t, 12), 2.0 if (p is not None and p < 0.05) else 0, min(abs(m.get("ic", 0) or 0), 0.3) * 30)
-            if strength < 2.0:              # not significant: not a predictive result worth ranking
+            why = self._result_outcome(copies, m)   # significant, but its own words, verdict or numbers say it is no working forecast
+            if why:
+                left[why] += 1
+                continue
+            if t > 25:                      # beyond what a predictive test in these projects produces: a parse slip or a level regression
+                dropped += 1
                 continue
             weight = 0.5 if r["result_kind"] == "synthetic_demo" else 1.0
             weight *= 0.6 if re.search(r"exploratory|not pre-?registered", name) else 1.0
@@ -546,7 +751,9 @@ class Answerer:
             by = defaultdict(list)
             for s, r, m in items:
                 by[r["pname"]].append((s, r, m))
-            return sorted(((k, max(v, key=lambda x: x[0]), len(v)) for k, v in by.items()), key=lambda kv: -kv[1][0])
+            # strength is capped (t at 12, IC at 0.3), so ties are common: the uncapped statistic decides between them
+            key = lambda x: (x[0], abs(x[2].get("ic", 0) or 0), abs(x[2].get("t_stat", 0) or 0))
+            return sorted(((k, max(v, key=key), len(v)) for k, v in by.items()), key=lambda kv: -kv[1][0])
 
         for label, items, n_show in (("Out-of-sample", [x for x in scored if x[1]["oos"]], 8),
                                      ("In-sample or unclear (not evidence of prediction)", [x for x in scored if not x[1]["oos"]], 4)):
@@ -559,10 +766,18 @@ class Answerer:
                 txt = f"{pname}: {truncate(r['name'], 150)} [{ms}]; {n} significant result{'s' if n != 1 else ''} in this group"
                 lines.append("- " + txt + " " + self._cite(ev, _ev("experiment", txt, project=r["slug"], title=r["title"], url=r["url"],
                                                                     path=r["path"] or r["location"], line=r["line"], claim_type="model_estimate", id=r["id"])))
-        notes = ["Strength = the result's t-stat (capped at 12), p < 0.05, or IC; forecast evaluations weighted up, exploratory and "
-                 "synthetic results down. It is a statistical ranking, not a measure of economic value."]
-        if invalid:
-            notes.append(f"{invalid} results their author marked invalid or rejected were left out.")
+        notes = ["Strength = the result's t-stat (capped at 12), p < 0.05 where no t-statistic is stated, or IC; forecast "
+                 "evaluations weighted up, exploratory and synthetic results down. It is a statistical ranking, not a measure of "
+                 "economic value. A negative relationship (a signal that predicts lower values) counts; a trading rule's loss does "
+                 "not. One result written to several files counts once."]
+        reasons = {"invalid": "their author marked invalid",
+                   "failed": "their own text or verdict says did not work (no edge, rejected, not supported, lost, insufficient, fragile)",
+                   "loss": "are a trading rule's loss (negative return, Sharpe or alpha)",
+                   "placebo": "are placebo (control) rows",
+                   "few": f"rest on fewer than {MIN_OBS} observations"}
+        for k, label in reasons.items():
+            if left.get(k):
+                notes.append(f"{left[k]} significant results that {label} were left out.")
         if dropped:
             notes.append(f"{dropped} results with |t| > 25 were left out as implausible for a predictive test.")
         notes += self._superseded_note()
@@ -573,7 +788,7 @@ class Answerer:
         ev, lines = [], [f"Most relevant passages for: _{q}_"]
         for psg in ps:
             lines.append(f"- **{psg['project']}** / {psg['title']}" + (f" › {psg['heading'].split(' > ')[-1]}" if psg.get("heading") else "")
-                         + f": {truncate(psg['text'], 220)} " + self._cite(ev, psg))
+                         + f": {truncate(psg['text'], 220)}{_auto_tag(psg)} " + self._cite(ev, psg))
         return {"answer": "\n".join(lines), "evidence": ev}
 
 

@@ -22,7 +22,7 @@ DECAY_TERMS = re.compile(r"(decay\w*|flat since|stopped working|no longer (?:wor
                          r"did not survive|fails out-of-sample|failed out-of-sample)", re.I)
 
 
-ALERT_RULES = "2026-12-16.1"     # version of the rules below; the backlog is consolidated once when it changes
+ALERT_RULES = "2026-12-17.1"     # version of the rules below; the backlog is consolidated once when it changes
 CONN_PER_RUN = 8                  # new speculative-connection alerts per sync, strongest first
 CONN_MIN_SALIENCE = 0.2           # both projects must cover the company, not just name it in passing
 
@@ -83,6 +83,31 @@ def _worth_connecting(db: DB, a: int, b: int, sym: str, slugs: dict) -> bool:
     return not (_about(slugs[a], sym, sa) and _about(slugs[b], sym, sb))
 
 
+def _conn_close_reason(db: DB, a: int, b: int, sym: str, slugs: dict, focus) -> str:
+    """Why a connection alert no longer meets the rules, in words for its detail."""
+    from .sync import PASSING_MENTIONS                  # sync imports this module
+    if sym not in focus:
+        return f"Resolved: {sym} no longer has an active call or a holding."
+    if a not in slugs or b not in slugs:
+        return "Resolved: one of the two projects is no longer in the registry."
+    eid = db.scalar("SELECT id FROM entities WHERE key=?", (f"company:{sym}",))
+    for pid in (a, b):
+        cover = _covers(db, pid, sym)
+        if cover >= CONN_MIN_SALIENCE:
+            continue
+        n = db.scalar("SELECT mentions FROM project_entities WHERE project_id=? AND entity_id=?", (pid, eid), 0) or 0
+        auto = db.scalar("""SELECT COALESCE(SUM(m.count), 0) FROM mentions m JOIN documents d ON d.id=m.document_id
+                            WHERE d.project_id=? AND m.entity_id=? AND d.doc_type='automated_report' AND d.status='active'""",
+                         (pid, eid), 0) or 0
+        if auto > n:
+            return (f"Resolved: {slugs[pid]}'s mentions of {sym} come from reports drafted by a language model, which are "
+                    "not research.")
+        if n < PASSING_MENTIONS:
+            return f"Resolved: {slugs[pid]} names {sym} only {n} time{'' if n == 1 else 's'}: a passing mention, not coverage."
+        return f"Resolved: {sym} is a minor subject of {slugs[pid]} (salience {cover:.2f}), too little to link the projects."
+    return f"Resolved: both projects are plainly about {sym}, so the link is already known."
+
+
 def run(ctx) -> dict:
     db: DB = ctx.db
     rid = ctx.run_id
@@ -127,6 +152,11 @@ def run(ctx) -> dict:
             continue
         doc_changes = [c for c in chs if c["kind"] in ("new_doc", "changed_doc", "new_page", "changed_page", "changed_result",
                                                        "model_outputs_changed", "new_commits", "updated")]
+        # a report drafted by a language model is not research: a change in one says nothing about a call, and neither
+        # does the folder-level 'updated' note that came with it
+        auto = _automated_paths(db, pid, [c["path"] for c in doc_changes if c["path"]])
+        if auto:
+            doc_changes = [c for c in doc_changes if c["path"] and c["path"] not in auto]
         if not doc_changes:
             continue
         paths = sorted({c["path"] for c in doc_changes if c["path"]})[:12]
@@ -319,9 +349,10 @@ def consolidate_backlog(db: DB) -> int:
     """Apply the current alert rules to alerts raised under older ones; nothing is deleted.
       - connection alerts: one per pair of projects and company (they used to repeat every month, once per direction),
         only on companies with an active call or a holding, and only where both projects really cover the company
-        and are not both plainly about it;
+        and are not both plainly about it (a company named fewer than three times in a project, or named only in
+        reports drafted by a language model, is not covered); a connection closed for that says why;
       - impact alerts: one per changed project and call (they used to repeat for every new set of changed files and for
-        every document stating the call);
+        every document stating the call); one raised only by changes in reports a language model drafted closes, saying why;
       - 'new project' alerts for a source that joined a project already known (e.g. a private backup repository);
       - one notice for all signal tables awaiting activation instead of one per table;
       - weaker-results alerts: one per project and drop (the same result written to a CSV and a report table counted
@@ -340,6 +371,7 @@ def consolidate_backlog(db: DB) -> int:
                   "OR dedupe_key LIKE 'new:%' OR dedupe_key LIKE 'sys:signal:%'")
     groups: dict = defaultdict(list)
     close: list = []
+    reasons: dict = {}                                  # alert id -> why it no longer meets the rules (added to its detail)
     for r in rows:
         parts = r["dedupe_key"].split(":")
         if parts[0] == "sys":
@@ -350,6 +382,7 @@ def consolidate_backlog(db: DB) -> int:
             groups[f"conn:{a}:{b}:{sym}"].append(r)
             if sym not in focus or not _worth_connecting(db, a, b, sym, slugs):
                 close.append(r)
+                reasons[r["id"]] = _conn_close_reason(db, a, b, sym, slugs, focus)
         elif parts[0] == "impact" and not (len(parts) == 4 and re.fullmatch(r"[0-9a-f]{10}", parts[3])):
             continue                                    # already in the new form (impact:pid:project:SYMBOL)
         elif parts[0] == "impact":                      # old form impact:pid:thesis_id:hash
@@ -391,6 +424,9 @@ def consolidate_backlog(db: DB) -> int:
     for i in range(0, len(ids), 400):
         part = ids[i:i + 400]
         db.execute(f"UPDATE alerts SET status='resolved', updated_at=? WHERE id IN ({','.join('?' * len(part))})", [now_iso()] + part)
+    for i in ids:
+        if i in reasons:
+            db.execute("UPDATE alerts SET detail = COALESCE(detail, '') || ' ' || ? WHERE id=?", (reasons[i], i))
     retitled = 0
     for r in db.all("SELECT id, title, evidence FROM alerts WHERE kind='thesis_changed' AND title LIKE '%()'"):
         path = next((e.get("path") for e in (loads(r["evidence"], []) or []) if e.get("path")), None)
@@ -398,6 +434,7 @@ def consolidate_backlog(db: DB) -> int:
             db.execute("UPDATE alerts SET title=? WHERE id=?", (r["title"][:-2] + f"({_file_name(path)})", r["id"]))
             retitled += 1
     outdated = _resolve_outdated_model_alerts(db)
+    automated = _close_impacts_on_automated_reports(db)
     restored = 0
     for r in db.all("SELECT id, created_at, subjects FROM alerts WHERE dedupe_key LIKE 'call:%' AND status IN ('new','seen') "
                     "AND detail LIKE 'No earlier call%'"):
@@ -409,9 +446,10 @@ def consolidate_backlog(db: DB) -> int:
                                    "missing for a while and came back unchanged, which is not a change.", r["id"]))
             restored += 1
     db.audit("assistant", "alerts.consolidate", "alerts",
-             {"rules": ALERT_RULES, "resolved": len(ids) + restored + outdated, "restored_calls": restored,
-              "outdated_model_alerts": outdated, "retitled": retitled, "kept_and_rekeyed": renamed, "groups": len(groups)})
-    return len(ids) + restored + outdated
+             {"rules": ALERT_RULES, "resolved": len(ids) + restored + outdated + automated, "restored_calls": restored,
+              "outdated_model_alerts": outdated, "impacts_on_automated_reports": automated, "retitled": retitled,
+              "kept_and_rekeyed": renamed, "groups": len(groups)})
+    return len(ids) + restored + outdated + automated
 
 
 MOVED_RX = re.compile(r"(\w+): (-?[\d.]+(?:e[-+]?\d+)?) -> (-?[\d.]+(?:e[-+]?\d+)?)")
@@ -504,6 +542,39 @@ def _said_before(db: DB, f) -> bool:
     return any(_norm_statement(r[0]) == key for r in db.all(
         "SELECT text FROM findings WHERE project_id=? AND id != ? AND COALESCE(first_seen, '') < ?",
         (f["project_id"], f["id"], f["first_seen"] or "")))
+
+
+def _automated_paths(db: DB, pid: int, paths: list[str]) -> set[str]:
+    """Those of the paths that are reports drafted by a language model in this project."""
+    out: set[str] = set()
+    paths = sorted(set(paths))
+    for i in range(0, len(paths), 400):
+        part = paths[i:i + 400]
+        out |= {r[0] for r in db.all(f"""SELECT DISTINCT path FROM documents WHERE project_id=? AND doc_type='automated_report'
+                                         AND path IN ({','.join('?' * len(part))})""", [pid] + part)}
+    return out
+
+
+def _close_impacts_on_automated_reports(db: DB) -> int:
+    """Close open impact alerts raised only by changes in reports a language model drafted (they used to count as
+    research), saying why."""
+    n = 0
+    slugs = {r["slug"]: r["id"] for r in db.all("SELECT id, slug FROM projects")}
+    for a in db.all("SELECT id, detail, evidence FROM alerts WHERE kind='impact' AND status IN ('new','seen')"):
+        changes = [e for e in loads(a["evidence"], []) or [] if e.get("kind") == "change" and e.get("path")]
+        pid = slugs.get(changes[0].get("project")) if changes else None
+        if not pid or len({e.get("project") for e in changes}) != 1:
+            continue
+        paths = [e["path"] for e in changes]
+        if _automated_paths(db, pid, paths) != set(paths):
+            continue
+        detail = (a["detail"] or "").rstrip()
+        detail += ("" if detail.endswith(".") else ".") + (
+            " Resolved: every changed file behind it is a report drafted by a language model, which is not research; such "
+            "changes no longer raise impact alerts.")
+        db.execute("UPDATE alerts SET status='resolved', updated_at=?, detail=? WHERE id=?", (now_iso(), detail, a["id"]))
+        n += 1
+    return n
 
 
 def _close_orphaned_impacts(db: DB) -> int:

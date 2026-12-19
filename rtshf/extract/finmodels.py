@@ -18,6 +18,9 @@ OUTPUT_LABELS = [
     ("base_value", re.compile(r"^\s*base\b", re.I)),
     ("bull_value", re.compile(r"^\s*bull\b", re.I)),
 ]
+# labels that name a related figure, not the output itself: 'a lower entry price (weighted value less a margin of
+# safety)' is a buy level derived from the target, not the target
+NOT_OUTPUT = {"price_target": re.compile(r"\bentry\b|\bbuy (?:below|under|at)\b|\baccumulat\w*|\bstop[- ]loss\b", re.I)}
 TYPE_HINTS = [
     ("dcf", re.compile(r"(dcf|discounted cash|free cash flow|terminal value|wacc)", re.I)),
     ("wacc", re.compile(r"(\bwacc\b|cost of equity|levered beta|unlevered beta)", re.I)),
@@ -242,7 +245,7 @@ def analyse(structure: dict, name: str) -> dict:
                 if heads and c_i in heads.values():
                     continue                            # a column header of a case table, not a label
                 for key, rx in OUTPUT_LABELS:
-                    if not rx.search(cell):
+                    if not rx.search(cell) or (key in NOT_OUTPUT and NOT_OUTPUT[key].search(cell)):
                         continue
                     if key in CASE_KEYS:
                         got = _case_label_value(rows, r_i, c_i, cell)

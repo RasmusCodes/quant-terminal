@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -71,8 +73,18 @@ def list_repos(owner: str, public_only: bool, http: HttpClient | None = None) ->
     return _list_rest(owner, http or HttpClient(), public_only=True)
 
 
-def _list_gh(owner: str) -> list[RepoInfo]:
-    p = _run(["gh", "repo", "list", owner, "--limit", "1000", "--json", GH_FIELDS], timeout=120)
+# GitHub's API answers 502/504 or times out now and then; such a failure is retried, others are raised at once
+TRANSIENT = re.compile(r"HTTP 5\d\d|timed? ?out|timeout|connection (?:reset|refused|aborted)|could not resolve|EOF", re.I)
+RETRY_WAITS = (10, 30)       # seconds before the second and third attempt
+
+
+def _list_gh(owner: str, waits: tuple = RETRY_WAITS) -> list[RepoInfo]:
+    for attempt in range(len(waits) + 1):
+        p = _run(["gh", "repo", "list", owner, "--limit", "1000", "--json", GH_FIELDS], timeout=120)
+        if p.returncode == 0 or attempt == len(waits) or not TRANSIENT.search(p.stderr or ""):
+            break
+        log.info("gh repo list failed (%s); retrying in %ss", (p.stderr or "").strip()[:120], waits[attempt])
+        time.sleep(waits[attempt])
     if p.returncode != 0:
         raise RuntimeError(f"gh repo list failed: {p.stderr.strip()[:300]}")
     out = []

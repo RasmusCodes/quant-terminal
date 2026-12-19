@@ -175,7 +175,12 @@ def profile_project(db: DB, tax: Taxonomy, project_id: int, overrides: dict, roo
         status = "in_progress"
     if sources and all(s["status"] == "missing" for s in sources):
         status = "removed"              # every folder and repository is gone: kept for history, hidden from the lists
-    summary = _summary(page, page_text, descs, readme_text, db, project_id)
+    summary_text = readme_text
+    if not summary_text:                # no README: the opening of the project's main write-up (least nested report first)
+        lead = sorted((d for d in docs if d["doc_type"] in ("report", "memo", "paper", "published_research") and not d["superseded"]),
+                      key=lambda d: (d["path"].count("/"), len(d["path"]), d["path"]))
+        summary_text = _doc_text(db, lead[0]["id"], 12000) if lead else ""
+    summary = _summary(page, page_text, descs, summary_text, db, project_id)
     vis = "public" if any(s["visibility"] == "public" for s in sources) or any(d["visibility"] == "public" for d in docs) else "private"
     repo = next((s for s in sources if s["kind"] == "github"), None)
     fields = {"summary": summary, "category": category, "secondary": dumps(secondary), "scores": dumps(scores),
@@ -408,10 +413,14 @@ def _summary(page, page_text, descs, readme_text, db, project_id) -> str:
         if d and len(d) > 25:
             return d[:500]
     for para in re.split(r"\n\s*\n", readme_text):
-        p = para.strip()
-        if re.match(r"^(?:[-*•]|\d{1,2}[.)])\s", p):      # a list is not a summary
+        # stored text keeps no blank line under a heading: the opening paragraph sits glued to the title
+        # ('# Pilot report\nA study of ...') and is read without it
+        p = re.sub(r"^(?:#[^\n]*\n)+", "", para.strip()).strip()
+        if re.match(r"^(?:[-*•]|\d{1,2}[.)])\s", p):          # a list is not a summary
             continue
-        if len(p) > 70 and not p.startswith(("#", "|", "```", "!", "<", "*Status", "> ")):
+        if re.match(r"^[*_]*status\b", p, re.I):               # '**Status, 2026-12-16.** ...' says where it stands, not what it is
+            continue
+        if len(p) > 70 and not p.startswith(("#", "|", "```", "!", "<", "> ")):
             p = re.sub(r"[*_`]", "", re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", p))
             return re.sub(r"\s+", " ", p)[:500]
     return descs[0] if descs else ""

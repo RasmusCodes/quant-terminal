@@ -21,8 +21,9 @@ LIVE = re.compile(r"(live trading|live results?|real money|real-money|in product
 PAPER = re.compile(r"(paper[- ]trad\w+|forward test\w*|shadow trad\w+)", re.I)
 BACKTEST = re.compile(r"(backtest\w*|historical (?:test|simulation)|walk-forward|net of costs|annual return|sharpe)", re.I)
 FORECAST_EVAL = re.compile(r"(forecast\w*|brier|log loss|mae\b|rmse|calibrat\w+|beat rate|hit rate)", re.I)
+# ('not pre-registered' and 'non-preregistered' label exploratory work, the opposite of a held-out test)
 OOS = re.compile(r"(out-of-sample|out of sample|\bOOS\b|walk-forward|walk forward|hold-?out|test set|test period|post-publication|"
-                 r"pre-registered|preregistered|forward test|leave-one-out|unseen|after the training)", re.I)
+                 r"(?<!not )(?<!non-)(?<!non )pre-?registered|forward test|leave-one-out|unseen|after the training)", re.I)
 IN_SAMPLE_ONLY = re.compile(r"(in-sample only|in sample only|full-sample fit|no holdout)", re.I)
 COSTS_YES = re.compile(r"(net of (?:\w+ )?costs|after (?:\w+ )?costs|transaction costs?|cost model|commission\w*|slippage|fees|"
                        r"half-spread|market impact|borrow cost|\bbps\b|costs modell?ed|costs_modeled)", re.I)
@@ -30,6 +31,15 @@ COSTS_NO = re.compile(r"(before costs|gross of costs|ignor\w+ costs|no transacti
 HYPOTHESIS = re.compile(r"\b(H\d{1,2}[a-z]?)\b[^.\n]{0,220}?\b(not supported|supported|narrowly rejected|rejected|confirmed|failed|passed|"
                         r"inconclusive|holds|does not hold)\b", re.I)
 VERDICT = re.compile(r"\bverdict\b\s*[:\-–]\s*([^.\n]{3,120})", re.I)
+# a section its author labels unusable ('4.4 The original test (invalid, reported for completeness)'): what it states is
+# no result, whatever its numbers ('invalidation conditions' is another word)
+INVALID_SECTION = re.compile(r"\binvalid(?:ated)?\b|\b(?:superseded|discarded|retracted|do not use)\b", re.I)
+
+
+def section_verdict(heading: str | None) -> str | None:
+    """'invalid: <section title>' when the innermost heading of a result says the author does not stand by it."""
+    last = (heading or "").split(" > ")[-1]
+    return f"invalid: {C._clean_md(last)}"[:300] if INVALID_SECTION.search(last) else None
 
 
 @dataclass
@@ -97,6 +107,19 @@ def plausible_metric(name: str, v: float) -> bool:
     return lo <= v <= hi
 
 
+def file_verdict(d) -> str | None:
+    """The verdict a results file states for itself ({"verdict": "no-edge", "verdict_reason": "..."}), at its top level or
+    under 'report' (a validation report), with the reason when there is one."""
+    if not isinstance(d, dict):
+        return None
+    for node in (d, d.get("report")):
+        if isinstance(node, dict) and isinstance(node.get("verdict"), str) and node["verdict"].strip():
+            reason = node.get("verdict_reason")
+            v = node["verdict"].strip()
+            return (f"{v}: {reason.strip()}" if isinstance(reason, str) and reason.strip() else v)[:300]
+    return None
+
+
 def _metrics_from_flat(flat: dict) -> dict:
     metrics = {}
     for k, v in flat.items():
@@ -122,13 +145,14 @@ def from_results_file(rel: str, fmt: str, raw: str) -> tuple[list[Experiment], l
         m = _metrics_from_flat(_flatten(data))
         if len([k for k in m if k not in ("n_obs", "volatility", "corr", "beta")]) >= 2:
             exps.append(Experiment(name=str(data.get("name") or data.get("label") or data.get("id") or stem), source_kind="results_file",
-                                   metrics=m, location=rel))
+                                   metrics=m, location=rel, verdict=file_verdict(data)))
         # dict of variants: {"variant": {"sharpe": ..}}
         elif all(isinstance(v, dict) for v in data.values()) and 1 < len(data) <= 60:
             for k, v in data.items():
                 mm = _metrics_from_flat(_flatten(v))
                 if len([x for x in mm if x not in ("n_obs", "volatility", "corr", "beta")]) >= 2:
-                    exps.append(Experiment(name=f"{stem}: {k}", source_kind="results_file", metrics=mm, location=rel, variant_of=stem))
+                    exps.append(Experiment(name=f"{stem}: {k}", source_kind="results_file", metrics=mm, location=rel, variant_of=stem,
+                                           verdict=file_verdict(v)))
     elif isinstance(data, list) and data and all(isinstance(x, dict) for x in data[:50]):
         keys = set().union(*[set(x) for x in data[:50]])
         if {"id", "label"} & keys and ({"description", "family", "note"} & keys):
@@ -212,8 +236,8 @@ def from_markdown_tables(text: str, rel: str, max_tables: int = 40, max_rows: in
                     label = re.sub(r"[*_`]", "", cells[0]) or f"row {ln}"
                     if metrics:
                         out.append(Experiment(name=f"{heading or 'Table'} — {label}"[:200], source_kind="report_table",
-                                              metrics=metrics, location=rel, line=ln, variant_of=heading or None,
-                                              extra={"columns": header[:12]}))
+                                              metrics=metrics, verdict=section_verdict(heading), location=rel, line=ln,
+                                              variant_of=heading or None, extra={"columns": header[:12]}))
             i = j
             continue
         i += 1
@@ -230,6 +254,7 @@ def from_text(chunks: list, rel: str) -> list[Experiment]:
     seen = set()
     for ch in chunks:
         role = C.section_role(ch.heading or "")
+        unusable = section_verdict(ch.heading)
         for off, stmt in C.statements(ch.text):
             if len(stmt) > 700:
                 continue
@@ -245,7 +270,7 @@ def from_text(chunks: list, rel: str) -> list[Experiment]:
             name = (hm.group(1).upper() + ": " if hm else "") + C._clean_md(stmt)[:140]
             out.append(Experiment(name=name, source_kind="hypothesis" if hm else "text", metrics=metrics,
                                   hypothesis=hm.group(1).upper() if hm else None,
-                                  verdict=_norm_verdict(hm.group(2)) if hm else None, location=rel,
+                                  verdict=unusable or (_norm_verdict(hm.group(2)) if hm else None), location=rel,
                                   line=(ch.line_start or 1) + off, extra={"statement": C._clean_md(stmt)[:600]}))
     return out[:60]
 

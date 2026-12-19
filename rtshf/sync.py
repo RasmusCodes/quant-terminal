@@ -26,7 +26,7 @@ from .taxonomy import Taxonomy
 from .textproc import Parsed
 from .util import HttpClient, dumps, loads, log, now_iso, read_text, sha1, slugify
 
-EXTRACTOR_VERSION = "2026-12-16.1"
+EXTRACTOR_VERSION = "2026-12-18.1"
 
 
 class SyncLocked(RuntimeError):
@@ -99,10 +99,19 @@ def run(settings: Settings, trigger: str = "manual", full: bool = False, only: s
         only = set(only or {"github", "local", "website", "portfolio"})
         if settings.is_public:
             only -= {"local", "portfolio"}
+        if only & {"github", "website"}:
+            waited = wait_for_network(["api.github.com"], float(settings.get("sync.network_wait_seconds", 90)))
+            if waited >= 1:
+                ctx.stats["network_wait_seconds"] = round(waited)
         gh_repos = _stage(ctx, "github.discover", lambda: discover_github(ctx), []) if "github" in only else []
         local_dirs = _stage(ctx, "local.discover", lambda: discover_local(ctx), []) if "local" in only else []
         resolve.assign_sources(db, settings.owner)
-        site_dir = WEB.find_local_source([Path(d["path"]) for d in local_dirs], settings.website_url) if local_dirs else None
+        dirs = [Path(d["path"]) for d in local_dirs]
+        if not dirs and "website" in only and not settings.is_public:
+            # a run without local discovery (--only website) still reads the site from its local source: the same pages
+            # every full run reads, matched to the same projects (the live pages alone would put research notes elsewhere)
+            dirs = [Path(r[0]) for r in db.all("SELECT path FROM sources WHERE kind='local' AND status='active' AND path IS NOT NULL")]
+        site_dir = WEB.find_local_source(dirs, settings.website_url) if dirs else None
         if "local" in only:
             for d in local_dirs:
                 _stage(ctx, f"local.ingest:{d['key']}", lambda d=d: ingest_local(ctx, d, force, site_dir))
@@ -157,6 +166,22 @@ def run(settings: Settings, trigger: str = "manual", full: bool = False, only: s
         except OSError:
             pass
     return {"run_id": run_id, "status": status, "stats": stats, "error": error}
+
+
+def wait_for_network(hosts: list[str], max_wait: float = 90.0, step: float = 10.0) -> float:
+    """Seconds spent waiting (at most max_wait) until the hosts resolve. A scheduled sync that starts as the machine
+    wakes from sleep would otherwise find no network and record every remote source as failed."""
+    import socket
+    t0 = time.time()
+    while True:
+        try:
+            for h in hosts:
+                socket.getaddrinfo(h, 443)
+            return time.time() - t0
+        except OSError:
+            if time.time() - t0 + step > max_wait:
+                return time.time() - t0
+            time.sleep(step)
 
 
 def _stage(ctx: Ctx, name: str, fn, default=None):
@@ -554,17 +579,27 @@ def refresh_thesis_status(db: DB, ctx: Ctx | None = None) -> list[dict]:
     return transitions
 
 
+PASSING_MENTIONS = 3       # a company named fewer times in a project is a passing mention there, however small the project
+PASSING_SALIENCE = 0.1     # its cap: below every 'covers' threshold (0.15 shared companies, 0.2 connections, 0.25 main subject)
+
+
 def refresh_project_entities(db: DB) -> None:
+    """How much each project is about each company, theme and data source. Documents a language model drafted
+    (automated_report) do not count: an agent's news digest about a company is not research on it."""
     db.execute("DELETE FROM project_entities")
     db.execute("""INSERT INTO project_entities(project_id, entity_id, mentions, documents, salience, role)
                   SELECT d.project_id, m.entity_id, SUM(m.count), COUNT(DISTINCT m.document_id),
                          SUM(m.count) * 1.0 + 3.0 * SUM(m.in_heading), NULL
                   FROM mentions m JOIN documents d ON d.id=m.document_id
-                  WHERE d.status='active' AND d.project_id IS NOT NULL GROUP BY d.project_id, m.entity_id""")
+                  WHERE d.status='active' AND d.project_id IS NOT NULL AND COALESCE(d.doc_type, '') != 'automated_report'
+                  GROUP BY d.project_id, m.entity_id""")
     # normalise salience within each project (0..1) so heavy projects do not dominate
     for p in db.all("SELECT project_id, MAX(salience) AS mx FROM project_entities GROUP BY project_id"):
         if p["mx"]:
             db.execute("UPDATE project_entities SET salience = salience / ? WHERE project_id=?", (p["mx"], p["project_id"]))
+    # in a small project one or two mentions can be the largest count there (salience 1.0): still a passing mention
+    db.execute("""UPDATE project_entities SET salience = MIN(salience, ?) WHERE mentions < ?
+                  AND entity_id IN (SELECT id FROM entities WHERE kind='company')""", (PASSING_SALIENCE, PASSING_MENTIONS))
 
 
 def _relations(ctx: Ctx) -> None:

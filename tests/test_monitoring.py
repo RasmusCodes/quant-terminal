@@ -191,6 +191,37 @@ def test_impact_alert_closes_when_the_project_has_no_call_left(tmp_path):
     assert db.scalar("SELECT COUNT(*) FROM alerts WHERE status='new'") == 2         # the live call, and an old-form key untouched
 
 
+def test_changes_in_drafted_reports_raise_no_impact_alert_and_old_ones_close(tmp_path, monkeypatch):
+    monkeypatch.setattr(H, "public_build", lambda owner, **k: None)
+    db = DB(tmp_path / "t.db")
+    _run(db, 0)
+    rid = _run(db, 1)
+    eid = db.insert("entities", {"kind": "company", "key": "company:WIDG", "name": "Widget Corp", "symbol": "WIDG"})
+    for pid, slug in ((1, "widget-research"), (2, "trading-runtime"), (3, "supplier-notes")):
+        db.insert("projects", {"id": pid, "slug": slug, "name": slug, "relevance": "investment"})
+    db.insert("theses", {"fingerprint": "w1", "symbol": "WIDG", "project_id": 1, "status": "active", "stance": "long",
+                         "rating": "BUY", "target_price": 52.2})
+    drafted = ["reports/auto/r1.md", "reports/auto/r2.md"]
+    for pid, path, doc_type in [(2, p, "automated_report") for p in drafted] + [(3, "notes/supplier-check.md", "report")]:
+        doc = db.insert("documents", {"source_id": pid, "project_id": pid, "path": path, "doc_type": doc_type, "status": "active"})
+        db.insert("mentions", {"entity_id": eid, "chunk_id": doc, "document_id": doc, "count": 6})
+        db.insert("changes", {"run_id": rid, "source_key": f"local:x/{pid}", "project_id": pid, "kind": "new_doc", "path": path})
+    db.insert("changes", {"run_id": rid, "source_key": "local:x/2", "project_id": 2, "kind": "updated", "path": ""})
+    db.insert("alerts", {"dedupe_key": "impact:2:1:WIDG", "kind": "impact", "basis": "actual_update", "severity": "notice",
+                         "title": "trading-runtime changed: WIDG call (BUY, target $52.2) may be affected",
+                         "detail": "2 change(s) in trading-runtime touch WIDG.", "status": "new", "created_at": "x", "updated_at": "x",
+                         "evidence": json.dumps([{"kind": "change", "project": "trading-runtime", "path": p} for p in drafted]
+                                                + [{"kind": "thesis", "id": 1}]), "run_id": rid})
+    A.run(_Ctx(db, rid))                                    # new rules: the backlog is consolidated first
+    a = {r["dedupe_key"]: r for r in db.all("SELECT dedupe_key, status, detail FROM alerts WHERE kind='impact'")}
+    assert a["impact:2:1:WIDG"]["status"] == "resolved"     # closed, and not brought back by the new drafted reports
+    assert a["impact:2:1:WIDG"]["detail"].endswith(
+        "Resolved: every changed file behind it is a report drafted by a language model, which is not research; such "
+        "changes no longer raise impact alerts.")
+    assert a["impact:3:1:WIDG"]["status"] == "new"          # a change in research still raises one
+    assert set(a) == {"impact:2:1:WIDG", "impact:3:1:WIDG"}
+
+
 def test_connections_need_real_coverage_and_a_link_not_already_known(tmp_path):
     db = DB(tmp_path / "t.db")
     eid = db.insert("entities", {"kind": "company", "key": "company:ACME", "name": "Acme Corp", "symbol": "ACME"})
@@ -202,6 +233,55 @@ def test_connections_need_real_coverage_and_a_link_not_already_known(tmp_path):
     assert A._worth_connecting(db, 2, 3, "ACME", slugs)          # main subject here, a real side topic there
     assert not A._worth_connecting(db, 2, 4, "ACME", slugs)      # a passing mention in pairs-lab
     assert not A._worth_connecting(db, 2, 9, "ACME", slugs)      # unknown project
+
+
+def test_a_connection_closed_by_the_coverage_rules_says_why(tmp_path):
+    db = DB(tmp_path / "t.db")
+    rid = _run(db, 0)
+    eid = db.insert("entities", {"kind": "company", "key": "company:ACME", "name": "Acme Corp", "symbol": "ACME"})
+    db.insert("theses", {"fingerprint": "t1", "symbol": "ACME", "project_id": 1, "status": "active", "stance": "long"})
+    for pid, slug in ((1, "widget-research"), (2, "home-automation"), (3, "news-digest")):
+        db.insert("projects", {"id": pid, "slug": slug, "name": slug})
+    db.insert("project_entities", {"project_id": 1, "entity_id": eid, "salience": 0.6, "documents": 5, "mentions": 30})
+    db.insert("project_entities", {"project_id": 2, "entity_id": eid, "salience": 0.1, "documents": 1, "mentions": 2})
+    db.insert("documents", {"id": 9, "source_id": 1, "project_id": 3, "path": "reports/digest.md", "doc_type": "automated_report",
+                            "status": "active"})
+    db.insert("mentions", {"entity_id": eid, "chunk_id": 1, "document_id": 9, "count": 12})
+    for key in ("conn:1:2:ACME", "conn:1:3:ACME"):
+        db.insert("alerts", {"dedupe_key": key, "kind": "connection", "basis": "speculative_connection", "severity": "info",
+                             "title": key, "detail": "Both projects cover ACME.", "status": "new", "created_at": "x",
+                             "updated_at": "x", "run_id": rid})
+    A.consolidate_backlog(db)
+    a = {r["dedupe_key"]: r for r in db.all("SELECT dedupe_key, status, detail FROM alerts")}
+    assert a["conn:1:2:ACME"]["status"] == "resolved"
+    assert "home-automation names ACME only 2 times: a passing mention, not coverage" in a["conn:1:2:ACME"]["detail"]
+    assert a["conn:1:3:ACME"]["status"] == "resolved"
+    assert "news-digest's mentions of ACME come from reports drafted by a language model" in a["conn:1:3:ACME"]["detail"]
+
+
+def test_a_transient_github_failure_is_retried(monkeypatch):
+    from types import SimpleNamespace
+
+    from rtshf.connectors import github as GH
+    calls = []
+
+    def fake_run(args, timeout=180, cwd=None):
+        calls.append(args)
+        if len(calls) == 1:
+            return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 504: Gateway Timeout (https://api.github.com/graphql)")
+        return SimpleNamespace(returncode=0, stdout='[{"name": "widget-lab", "url": "https://example.org/widget-lab", '
+                                                    '"nameWithOwner": "someone/widget-lab", "visibility": "PUBLIC"}]', stderr="")
+    monkeypatch.setattr(GH, "_run", fake_run)
+    repos = GH._list_gh("someone", waits=(0, 0))
+    assert len(calls) == 2 and [r.name for r in repos] == ["widget-lab"]
+    calls.clear()
+    monkeypatch.setattr(GH, "_run", lambda args, timeout=180, cwd=None: calls.append(args) or SimpleNamespace(
+        returncode=1, stdout="", stderr="gh: Not Found (HTTP 404)"))
+    try:
+        GH._list_gh("someone", waits=(0, 0))
+    except RuntimeError:
+        pass
+    assert len(calls) == 1                                  # a permanent error is not retried
 
 
 def test_signal_tables_share_one_notice(tmp_path):

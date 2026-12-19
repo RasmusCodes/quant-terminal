@@ -17,7 +17,7 @@ from .util import log, loads
 FTS_SAFE = re.compile(r"[^\w\s]")
 DOC_TYPE_BOOST = {"published_research": 1.25, "memo": 1.25, "report": 1.15, "paper": 1.15, "project_page": 1.1, "readme": 1.05,
                   "essay": 1.0, "deck": 1.0, "note": 0.95, "notebook": 0.9, "doc": 0.9, "model": 0.85, "technical_doc": 0.75,
-                  "design_doc": 0.6, "portfolio_page": 0.9}
+                  "design_doc": 0.6, "portfolio_page": 0.9, "automated_report": 0.6}
 
 
 @dataclass
