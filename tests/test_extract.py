@@ -156,6 +156,65 @@ def test_results_in_a_section_its_author_marks_invalid_are_invalid():
     assert a.verdict == "invalid: Run A (INVALID: stale prices)" and b.verdict is None
 
 
+def test_table_headers_that_name_statistics():
+    assert C.metric_name("Net t", table=True) == "t_stat" and C.metric_name("alpha_t", table=True) == "t_stat"
+    assert C.metric_name("Price at t", table=True) is None and C.metric_name("Cost r/t", table=True) is None
+    assert C.metric_name("alpha_p", table=True) == "p_value" and C.metric_name("Holm p", table=True) == "p_value"
+    # a probability and a model check are no test of the result: a small 'Kupiec p' means the model failed
+    assert C.metric_name("Break-even p", table=True) is None and C.metric_name("Kupiec p", table=True) is None
+    assert C.metric_name("Alpha/yr", table=True) == "alpha" and C.metric_name("Trades/yr", table=True) is None
+    assert C.metric_name("Net Sharpe", table=True) == "sharpe" and C.metric_name("Gross Sharpe", table=True) is None
+    assert C.metric_name("Net ret/yr", table=True) == "ann_return" and C.metric_name("median_turnover", table=True) is None
+    assert C.metric_name("R²", table=True) == "r2"
+    assert "ic" not in C.text_metrics("the BOOK-IC1 book") and "r2" not in C.text_metrics("R2000 members")
+    assert C.text_metrics("rank IC 0.04")["ic"] == 0.04
+
+
+def test_one_column_result_tables():
+    md = ("### Screen results\n\n| | Result |\n|---|---|\n"
+          "| Rank IC, full model | 0.21 (t 6.3) |\n"
+          "| Top minus bottom fifth, per year | 4.5 pp (t 3.1) |\n"
+          "| Long leg alone | 3 data feeds |\n")
+    a, b = X.from_markdown_tables(md, "screen.md")              # the last row states no statistic
+    assert a.name == "Screen results — Rank IC, full model" and a.metrics == {"ic": 0.21, "t_stat": 6.3}
+    assert b.metrics == {"estimate": 4.5, "t_stat": 3.1}          # a difference, whatever it measures
+
+
+def test_table_cells_state_verdicts_and_first_runs_are_not_results():
+    md = ("## Hypotheses\n\n| Hypothesis | First run | Corrected run | Verdict |\n|---|---|---|---|\n"
+          "| H1 Widget carry earns a premium | +0.9% (t 2.6) | +0.4% (t 1.1) | Rejected |\n"
+          "| H2 Gadget momentum | 0.12 (t 1.0) | **Supported:** 0.35 (t 2.9) | |\n")
+    a, b = X.from_markdown_tables(md, "hyp.md")
+    assert a.hypothesis == "H1" and a.verdict == "rejected" and a.metrics == {"estimate": 0.4, "t_stat": 1.1}
+    assert b.verdict == "supported" and b.metrics["t_stat"] == 2.9
+
+
+def test_statements_in_cells_that_are_no_statistics():
+    assert X._cell_stats("+2.1% (t 2.5, p = 0.01)", "Value") == {"t_stat": 2.5, "p_value": 0.01}
+    assert X._cell_stats("p = 1 - PSR(0)", "Value") == {}                       # a formula
+    assert X._cell_stats("including t = 0", "Value") == {}                      # a point in time
+    assert X._cell_stats("traded only when the p-value < 0.05", "Value") == {}  # a rule
+    assert X._cell_stats("forecast at (t+1)", "Value") == {}
+
+
+def test_table_rows_take_the_alpha_t_the_net_column_and_their_own_p():
+    md = ("### Books\n\n| Book | Window | Mean per year | t (NW) | Alpha per year | t (alpha) | Trades/yr |\n"
+          "|---|---|---|---|---|---|---|\n| ACME | full | 5.1 | 2.7 | 3.2 | 1.8 | 140 |\n| ACME | recent | 1.2 | 0.6 | 0.8 | 0.4 | 150 |\n")
+    a, b = X.from_markdown_tables(md, "books.md")
+    assert (a.name, b.name) == ("Books — ACME (full)", "Books — ACME (recent)")
+    assert a.metrics == {"alpha": 3.2, "t_stat": 1.8}             # the alpha's t, not the mean's; trades a year are no sample
+    md = ("| Strategy | Gross Sharpe | Net Sharpe | Net ret/yr | Net t | Sharpe vs baseline | p |\n|---|---|---|---|---|---|---|\n"
+          "| Widget carry | 0.95 | 0.62 | 3.3 | 2.4 | -0.21 | 0.03 |\n")
+    assert X.from_markdown_tables(md, "s.md")[0].metrics == {"sharpe": 0.62, "ann_return": 3.3, "t_stat": 2.4}
+    md = "| spec | sharpe gross | sharpe net |\n|---|---|---|\n| GADG | 0.81 | -0.35 |\n"
+    assert X.from_markdown_tables(md, "k.md")[0].metrics == {"sharpe": -0.35}
+    md = "| model | n | MAPE_% | IC_beat | IC_beat_t |\n|---|---|---|---|---|\n| ridge | 410 | 4.4 | 0.07 | 2.9 |\n"
+    assert X.from_markdown_tables(md, "e.md")[0].metrics == {"n_obs": 410.0, "mape": 4.4, "ic": 0.07, "t_stat": 2.9}
+    md = "| book | aum_usd | net_sharpe |\n|---|---|---|\n| WIDG | 100000000.0 | 0.41 |\n| WIDG | 2000000000.0 | 0.18 |\n"
+    assert [e.name for e in X.from_markdown_tables(md, "cap.md")] == ["Table — WIDG (aum_usd 100,000,000)",
+                                                                       "Table — WIDG (aum_usd 2,000,000,000)"]
+
+
 def test_results_file_json():
     raw = '[{"name": "momentum", "metrics": {"sharpe": 0.8, "t_stat": 2.4}, "oos": true, "costs": "stated"}]'
     exps, strategies = X.from_results_file("results/rts_experiments.json", "json", raw)

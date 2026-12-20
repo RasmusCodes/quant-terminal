@@ -124,6 +124,34 @@ def test_a_result_whose_verdict_says_no_edge_did_not_hold_out_of_sample(tmp_path
     assert any("1 placebo (control) rows" in n for n in res["notes"])
 
 
+def test_forecast_skill_is_no_return_after_costs(tmp_path, monkeypatch):
+    s = _settings(tmp_path, monkeypatch)
+    db = DB(s.db_path)
+    db.insert("projects", {"id": 1, "slug": "sales-lab", "name": "Sales lab", "relevance": "investment"})
+    rows = [("Revenue forecast, holdout — Ridge", {"ic": 0.28, "t_stat": 6.4}, "forecast_evaluation"),     # made-up results
+            ("Widget signal rank IC, holdout", {"ic": 0.03, "t_stat": 2.4}, "historical_backtest")]
+    for i, (name, m, kind) in enumerate(rows):
+        db.insert("experiments", {"fingerprint": f"e{i}", "project_id": 1, "name": name, "oos": 1, "result_kind": kind,
+                                  "metrics": json.dumps(m), "status": "active"})
+    a = Answerer(db, s)
+    res = a.h_oos_alpha("Which strategies work out of sample?", NONE)
+    assert "Widget signal" in res["answer"] and "Revenue forecast" not in res["answer"]
+    assert "Revenue forecast" in a.h_predictive("Which results are most predictive?", NONE)["answer"]
+
+
+def test_a_result_whose_report_states_costs_is_not_flagged_for_its_bare_table(tmp_path, monkeypatch):
+    s = _settings(tmp_path, monkeypatch)
+    db = DB(s.db_path)
+    db.insert("projects", {"id": 1, "slug": "pairs-lab", "name": "Pairs lab", "relevance": "investment"})
+    flag = json.dumps([{"flag": "costs_not_stated", "status": "possible"}])
+    for i, (name, costs, flags) in enumerate((("Gadget pairs, holdout, net of costs", "stated", "[]"),
+                                              ("Table 3 — Gadget pairs", None, flag))):          # the same made-up result
+        db.insert("experiments", {"fingerprint": f"e{i}", "project_id": 1, "name": name, "oos": 1, "costs": costs, "flags": flags,
+                                  "metrics": json.dumps({"sharpe": 0.47, "t_stat": 1.8}), "status": "active"})
+    res = Answerer(db, s).h_oos_alpha("Which strategies work out of sample?", NONE)
+    assert "costs stated" in res["answer"] and "costs_not_stated" not in res["answer"]
+
+
 def _company(db, sym="ACME", name="Acme Widgets Inc"):
     eid = db.insert("entities", {"kind": "company", "key": f"company:{sym}", "name": name, "symbol": sym, "meta": "{}"})
     db.insert("securities", {"symbol": sym, "name": name, "entity_id": eid})

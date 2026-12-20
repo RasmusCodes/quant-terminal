@@ -202,6 +202,296 @@ def _from_csv(rel: str, raw: str, stem: str, delim: str) -> list[Experiment]:
 
 # ----------------------------------------------------------------------------------------- markdown tables
 TABLE_ROW = re.compile(r"^\s*\|(.+)\|\s*$")
+# Statistics a cell states in words ('0.31 (t 12)', '+2.15%, t = 2.80', '+6.1% (alpha t 2.2)', '-0.12 (p = 0.37)',
+# 'Holm p < 0.001'). A lone 't' followed by a space or '=' is a t-statistic; '(t+1)' and 't^2' are formulas, 'T = 1.5' a
+# maturity, 'pp' a unit.
+CELL_T = re.compile(r"(?<![\w.^/])t(?:-stat(?:istic)?s?)?(?:\s*[=:]\s*|\s+(?:of\s+)?)([-+−–]?\d+(?:\.\d+)?)(?![\d.]*%)(?![\w.])")
+CELL_P = re.compile(r"(?<![\w.])p(?:-value)?(?:\s*([=<≤:])\s*|\s+(?:of\s+)?)(0?\.\d+|1(?:\.0+)?|\d(?:\.\d+)?[eE][-−]\d+)(?![\w.])")
+# ... but not inside a formula ('p = 1 - PSR(0)'), at a point in time ('including t = 0', 'at t = 1') or in a rule
+# ('traded only when the p-value < 0.05')
+FORMULA_AFTER = re.compile(r"\s*[-+*/×÷^·]\s*(?:[A-Z(]|[a-z]\w*\()")
+TIME_BEFORE = re.compile(r"\b(?:at|from|to|until|till|including|after|before|time|step|period|date|day|when|where|if)\s*$", re.I)
+RULE_BEFORE = re.compile(r"\b(?:when|if|unless|only|requires?|required|threshold|cut-?off|must|should|needs?)\b", re.I)
+HEADER_T = re.compile(r"\(\s*t(?:-stat(?:istic)?)?\s*\)", re.I)        # 'Alpha per year (t)': cells read '+1.5% (1.21)'
+PAREN_T = re.compile(r"^[^()]*?\(\s*([-+−–]?\d+(?:\.\d+)?)\s*[,;)]")
+# the number a cell opens with, when a unit, a bracket or a comparison follows it: '6.5 pp (t 4.4)', '0.512 vs 0.488',
+# '−0.021 (t −1.35)'; not '12/12' or '3 data feeds', which are counts
+LEAD_NUM = re.compile(r"^[\s~≈]*([-+−–]?)\$?(\d[\d,]*(?:\.\d+)?)(?![\d,.]*\s*/)"
+                      r"(?=\s*(?:%|pp\b|bps?\b|x\b|×|percentage points?\b|points?\b|cents?\b|c\b|nats?\b|bits?\b)"
+                      r"|\s*(?:$|[(\[,;:±→]|->|vs\.?(?!\w)|versus\b|per\b|a year\b|on\b|in\b|over\b|against\b|relative\b))", re.I)
+LEAD_COUNT = re.compile(r"^[\s~≈]*\$?(\d[\d,]*(?:\.\d+)?)")
+# the statistic a row label or column header names, when it names exactly one ('Rank IC, full model' -> ic)
+NAMED = [("ic", re.compile(r"\b(?:rank\s+)?IC\b|(?i:\binformation coefficient\b)")), ("sharpe", re.compile(r"\bsharpe\b", re.I)),
+         ("alpha", re.compile(r"\balpha\b", re.I)), ("hit_rate", re.compile(r"\b(?:hit|win)\s+rate\b", re.I)),
+         ("cagr", re.compile(r"\bCAGR\b")), ("r2", re.compile(r"\bR(?:²|\^2)|\bR2\b|\br-squared\b", re.I)),
+         ("brier", re.compile(r"\bbrier\b", re.I)), ("auc", re.compile(r"\bAUC\b"))]
+ANNUAL = re.compile(r"\b(?:return|mean)\b[^|]{0,20}?\b(?:per year|a year|annual(?:i[sz]ed)?)\b|\bannual(?:i[sz]ed)? (?:return|mean)\b", re.I)
+# a label that compares two things states a difference, whatever statistic it names ('Δ IC from adding build')
+CONTRAST = re.compile(r"Δ|\s[−–-]\s|\bminus\b|\bdifference\b|\bvs\.?\b|\bversus\b|\bchange\b|\bgap\b", re.I)
+# a verdict a cell opens with ('**Supported:** +2.7% a year', 'Rejected, narrowly: ...', 'opposite direction')
+TABLE_VERDICT = re.compile(r"^(not supported|supported|rejected|confirmed|pass(?:e[sd])?|holds?|does not hold|prediction failed|failed|"
+                           r"opposite direction|wrong sign|null|not significant|inconclusive|no[- ]edge)\b"
+                           r"(,[^:;.()]{1,30}|\s\([^:;.()]{1,30}\))?[\s:;.]*", re.I)
+VERDICT_HEADER = re.compile(r"^(?:verdict|conclusion|outcome|decision)\b", re.I)
+LABEL_HEADER = re.compile(r"^(?:hypothes\w*|question|test|description|claim|rule|falsifier|contrast|comparison|measure|statistic)\b", re.I)
+# columns that hold no result: what was expected or planned, rules and conventions, sources and commentary
+SKIP_HEADER = re.compile(r"\b(?:expect\w*|predict(?:ion|ed)?|prior|threshold|target|plan(?:ned)?|sources?|notes?|citations?|"
+                         r"references?|definitions?|construction|criteri(?:on|a)|link|url|path|conventions?|formulas?|caveats?|"
+                         r"comments?|remarks?|interpretation|meaning|limitations?)\b"
+                         r"|\b(?:when|if)\s*$"                                    # 'Passes when'
+                         r"|^(?:candidates?|rules?|conditions?|assumptions?|parameters?|settings?|inputs?|how\b.*|why\b.*|"
+                         r"method|implementation|files?|code|commands?|scripts?|config\w*)$", re.I)
+OLD_HEADER = re.compile(r"\b(?:first run|first look|published|original|second look|as first|before)\b", re.I)    # next to a 'Corrected' column
+# a column header that names nothing beyond the statistic: a row read only from it needs no '— t (NW)'
+BARE_STAT = re.compile(r"t|p|t-?stat(?:istic)?s?|t[-_ ]?value|p-?val(?:ue)?s?|nw[-_ ]t|t[-_ ]nw|tstat", re.I)
+ESTIMATE_HEADER = re.compile(r"^(?:estimate|effect|coefficient|difference)\b", re.I)
+# a column header that says nothing about what its cells measure: a result's name needs no '— Result'
+GENERIC_HEADER = re.compile(r"(?:results?|values?|findings?|answers?|outcomes?|evidence|estimates?|statistics?|numbers?|"
+                            r"figures?|summary|details?|what (?:it|we|i) found)?", re.I)
+STRONG_NAMED = C.RETURN_METRICS | {"ic", "hit_rate", "brier", "r2"}
+
+
+def table_verdict(text: str) -> tuple[str | None, str]:
+    """(verdict, rest of the cell) for a cell that opens with its verdict, in the words the answers read:
+    'supported', 'rejected', 'rejected, narrowly', 'rejected: opposite direction', 'inconclusive'."""
+    m = TABLE_VERDICT.match(text)
+    if not m:
+        return None, text
+    w = m.group(1).lower()
+    base = ("supported" if w in ("supported", "confirmed", "pass", "passes", "passed", "hold", "holds")
+            else "inconclusive" if w == "inconclusive" else "rejected")
+    plain = base == "supported" or w in ("rejected", "inconclusive", "not supported", "failed", "does not hold")
+    return ((base if plain else f"{base}: {w}") + (m.group(2) or "").rstrip())[:120], text[m.end():]
+
+
+def _named(text: str) -> str | None:
+    found = [k for k, rx in NAMED if rx.search(text)]
+    if len(found) == 1:
+        return found[0]
+    return "ann_return" if not found and ANNUAL.search(text) else None
+
+
+def _stat(rx: re.Pattern, text: str) -> re.Match | None:
+    """The first t (CELL_T) or p (CELL_P) the text states as a result: not part of a formula, a point in time or a rule."""
+    for m in rx.finditer(text):
+        before = text[:m.start()]
+        if FORMULA_AFTER.match(text, m.end()) or TIME_BEFORE.search(before):
+            continue
+        if rx is CELL_T and m.group(1).lstrip("+-−–") == "0":         # 't = 0' is a start date, not a statistic
+            continue
+        if rx is CELL_P and m.group(1) in ("<", "≤") and RULE_BEFORE.search(re.split(r"[;(]|\.\s", before)[-1]):
+            continue
+        return m
+    return None
+
+
+def _cell_stats(text: str, header: str) -> dict:
+    """t, p and the statistics the cell names in words ('net Sharpe 0.47, t 1.62 (p 0.06)')."""
+    m = {k: v for k, v in C.text_metrics(text).items() if k not in ("t_stat", "p_value")}
+    tm = _stat(CELL_T, text) or (PAREN_T.match(text) if HEADER_T.search(header) else None)
+    t = C.to_float(tm.group(1)) if tm else None
+    if t is not None and plausible_metric("t_stat", t):
+        m["t_stat"] = t
+    pm = _stat(CELL_P, text)
+    p = C.to_float(pm.group(2)) if pm else None
+    if p is not None and plausible_metric("p_value", p):
+        m["p_value"] = p
+    return m
+
+
+# a measured value, not a label: '0.47', '+2.6%', '0.120 [0.041, 0.199]', '+125 (2.15)' (whole numbers such as a fund
+# size or a horizon can label a row)
+MEASURED = re.compile(r"[\s~≈]*[-+−–]?\$?(?:\d[\d,]*\.\d+|\d[\d,]*\s*%|\d[\d,]*(?=\s*[\[(]))(?:\s*(?:%|pp|bps?|x|×))?(?:\s*[\[(].*)?")
+# ... unless its header names a setting the rows vary: a fund size, a window, a horizon ('aum_usd': '1000000000.0')
+GRID_HEADER = re.compile(r"\b(?:aum|size|capacity|capital|fund|notional|window|period|horizon|lag|leverage|scenario|universe)s?\b|\busd$",
+                         re.I)
+
+
+def _distinguishing_cols(rows: list[list[str]], label_cols: list[int], exclude: set, header: list[str]) -> list[int]:
+    """When rows repeat a label ('Correlation within industry' twice), the columns of short labels, left to right, that
+    tell them apart ('full' / 'headline'; 'dev', 'Backlog growth'; a fund size), at most three: they join the label in
+    brackets."""
+    labels = [tuple(t[j] for j in label_cols) for t in rows]
+    picked: list[int] = []
+    for j in range(1, len(rows[0]) if rows else 0):
+        if len(set(labels)) == len(labels) or len(picked) == 3:
+            break
+        if j in label_cols or j in exclude:
+            continue
+        cells = [t[j] for t in rows]
+        grid = GRID_HEADER.search(C._clean_md(header[j]).replace("_", " "))
+        if not all(0 < len(c) <= 40 for c in cells) or (not grid and sum(bool(MEASURED.fullmatch(c)) for c in cells) * 2 > len(cells)):
+            continue
+        if len(set(zip(labels, cells))) > len(set(labels)):
+            picked.append(j)
+            labels = [lab + (c,) for lab, c in zip(labels, cells)]
+    return picked
+
+
+def _label_part(cell: str, head: str) -> str:
+    """A distinguishing cell as it joins a label: a measured-looking number says what it is ('aum_usd 1,000,000,000';
+    a year or a count stays as it is)."""
+    v = C.to_float(cell) if re.fullmatch(r"[-+]?\d[\d,]*\.\d+", cell.strip()) else None
+    if v is None:
+        return cell
+    return f"{C._clean_md(head)} {v:,.0f}" if v == int(v) and abs(v) >= 1000 else f"{C._clean_md(head)} {cell.strip()}"
+
+
+def _old_cols(clean: list[str]) -> set[int]:
+    """Next to a 'Corrected' column, the first run's columns ('First look | Difference | Holm p | Corrected run | ...'):
+    those whose header says so, and those from the first of them up to the corrected column. They hold no result."""
+    norm = [h.replace("_", " ") for h in clean]
+    c = next((j for j, h in enumerate(norm) if j and re.search(r"\bcorrect", h, re.I)), None)
+    if c is None:
+        return set()
+    old = {j for j, h in enumerate(norm) if j and OLD_HEADER.search(h)}
+    first = min(old, default=c)
+    return old | set(range(first, c))
+
+
+def _inline_table(heading: str, header: list[str], body: list, mcols: dict, rel: str, max_rows: int) -> list[Experiment]:
+    """A table whose header names no statistic. A cell is a result when it states a t-statistic or a p-value (or two named
+    statistics); the row label (and a 'Hypothesis' or 'Test' column) names it, a 'Verdict' column or the cell's own
+    opening word gives its verdict. Columns of expectations, sources or notes hold no result, and next to a 'Corrected'
+    column the first-run figures are not results either. The number a cell opens with is the statistic the label (or
+    else the header) names, otherwise an 'estimate'. A result's name carries its column's header unless the header
+    says nothing ('Result')."""
+    clean = [C._clean_md(h) for h in header]
+    vcol = next((j for j, h in enumerate(clean) if j and VERDICT_HEADER.match(h)), None)
+    label_cols = [0] + ([1] if len(clean) > 2 and LABEL_HEADER.match(clean[1]) else [])
+    old = _old_cols(clean)
+    ncols = {j for j, n in mcols.items() if n == "n_obs"}
+    ecol = next((j for j, h in enumerate(clean) if j and ESTIMATE_HEADER.match(h)), None)
+    values = [j for j in range(1, len(clean)) if j not in label_cols and j != vcol and j not in ncols and j != ecol
+              and not SKIP_HEADER.search(clean[j]) and not SKIP_HEADER.search(_strip_unit(clean[j])) and j not in old]
+    rows = []
+    for ln, cells in body[:max_rows]:
+        if len(cells) != len(header):
+            continue
+        texts = [C._clean_md(c) for c in cells]
+        found = {}
+        for j in values:
+            verdict, rest = table_verdict(texts[j])
+            stats = _cell_stats(rest, clean[j])
+            if {"t_stat", "p_value"} & stats.keys() or len(STRONG_NAMED & stats.keys()) >= 2:
+                found[j] = (verdict, rest, stats)
+        if found:
+            rows.append((ln, texts, found))
+    if not rows:
+        return []
+    stat_cols = {j for _, _, f in rows for j in f}
+    multi = len(stat_cols) > 1
+    extra = _distinguishing_cols([t for _, t, _ in rows], label_cols, set(mcols) | stat_cols | {vcol, ecol}, clean)
+    out = []
+    for ln, texts, found in rows:
+        label = ": ".join(texts[j] for j in label_cols if texts[j]) or f"row {ln}"
+        if extra:
+            label += f" ({', '.join(_label_part(texts[j], clean[j]) for j in extra)})"
+        hyp = re.match(r"(H\d{1,2}[a-z]?(?:-[a-z0-9]+)*)\b", label, re.I)
+        row_verdict = section_verdict(heading) or (table_verdict(texts[vcol])[0] if vcol is not None else None)
+        for j, (verdict, rest, stats) in found.items():
+            metrics = dict(stats)
+            lead = LEAD_NUM.match(rest)
+            v = C.to_float(lead.group(1) + lead.group(2)) if lead else None
+            if v is None and ecol is not None:
+                lead = LEAD_NUM.match(texts[ecol])
+                v = C.to_float(lead.group(1) + lead.group(2)) if lead else None
+            # (a named statistic already read from the cell is not stated twice; a t-statistic of the same size is
+            # another number: '+0.1% (0.1)' under 'Alpha per year (t)')
+            if v is not None and v not in [x for k, x in metrics.items() if k not in ("t_stat", "p_value")]:
+                key = (None if CONTRAST.search(label) else _named(label)) or _named(clean[j]) or "estimate"
+                metrics.setdefault(key if key == "estimate" or plausible_metric(key, v) else "estimate", v)
+            for k in ncols:
+                n = LEAD_COUNT.match(texts[k])
+                if n and C.to_float(n.group(1)) is not None:
+                    metrics.setdefault("n_obs", C.to_float(n.group(1)))
+            named = multi or not GENERIC_HEADER.fullmatch(_strip_unit(clean[j]))
+            col = f" — {clean[j]}" if named and clean[j] else ""
+            out.append(Experiment(name=f"{heading or 'Table'} — {label}{col}"[:200], source_kind="report_table", metrics=metrics,
+                                  hypothesis=hyp.group(1).upper() if hyp else None, verdict=row_verdict or verdict,
+                                  location=rel, line=ln, variant_of=heading or None,
+                                  extra={"columns": header[:12], "statement": f"{label}{f' ({clean[j]})' if col else ''}: {texts[j]}"[:600]}))
+    return out
+
+
+def _contrast(text: str) -> bool:
+    t = C._clean_md(text).replace("_", " ")
+    return bool(CONTRAST.search(t) or re.search(r"\bdiff\b", t, re.I))
+
+
+def _result_cols(header: list[str], mcols: dict) -> dict:
+    """The columns that state a row's statistics, in column order. A statistic stated before and after costs is the net
+    column's ('Sharpe (gross) | Sharpe (net)', 'sharpe_gross | sharpe_net'). A t column named after another column
+    ('IC_beat | IC_beat_t') is that column's t: when that column's header names a statistic ('IC') the row has, it is
+    read as that statistic, so the t does not stand next to another one ('MAPE')."""
+    hn = {k: C._clean_md(h).replace("_", " ") for k, h in enumerate(header)}
+    out = {k: n for k, n in mcols.items()
+           if not (re.search(r"\bgross\b", hn[k], re.I)
+                   and any(n2 == n and k2 != k and re.search(r"\bnet\b", hn[k2], re.I) for k2, n2 in mcols.items()))}
+    for k, n in list(out.items()):
+        if n != "t_stat":
+            continue
+        h = C._clean_md(header[k])
+        base = re.sub(r"[\s_\-]+t(?:[-_ ]?stat(?:istic)?s?)?$", "", h, flags=re.I).lower()
+        j = next((j for j, x in enumerate(header) if j != k and base != h.lower() and C._clean_md(x).lower() == base), None)
+        if j is None or j in out or _contrast(hn[j]):
+            continue
+        m = _named(hn[j])
+        if m and m not in out.values():
+            out[j] = m
+    return dict(sorted(out.items()))
+
+
+def _metric_row(cells: list[str], header: list[str], mcols: dict, tcols: list[int]) -> tuple[dict, int | None]:
+    """One row of a table whose header names its statistics, and the column its t (else its p) came from. Each
+    statistic is its column's first number, the first column naming it wins. A t-statistic sits in a 't' column or in a
+    cell's brackets ('0.80 (t 3.4)'; under 'Alpha (t)', '4.1% (2.2)'); when the row has an alpha and a t belongs to it
+    ('t (alpha)', 'Alpha t'), that t and its p are the row's, not the t of a mean in an earlier column. The t or p of a
+    comparison ('Sharpe vs STATIC, p', 'Difference vs Q [95% CI] | p') is not the row's when the row states its own
+    return and is no comparison itself: a strategy significantly worse than the reference would read as significant."""
+    metrics, ts, ps = {}, [], []                           # ts, ps: (column, value) in column order
+    for k, n in mcols.items():
+        cell = re.sub(r"[*_`]", "", cells[k])
+        v = C.to_float(cell.split(" ")[0])
+        read = v is not None and plausible_metric(n, v)
+        if read:
+            if n in ("t_stat", "p_value"):
+                (ts if n == "t_stat" else ps).append((k, v))
+            elif n not in metrics:
+                metrics[n] = v
+        if n != "n_obs":
+            st = _cell_stats(C._clean_md(cells[k]), header[k])
+            if "t_stat" in st and not (read and n == "t_stat"):
+                ts.append((k, st["t_stat"]))
+            if "p_value" in st and not (read and n == "p_value"):
+                ps.append((k, st["p_value"]))
+
+    def owner(k):
+        return _named(re.sub(r"_", " ", C._clean_md(header[k])))
+
+    def compares(k):              # a comparison's column, or a t or p column after one ('Difference vs Q [95% CI] | p')
+        j = k
+        while j > 0 and not _contrast(header[j]) and C.metric_name(_strip_unit(header[j]), table=True) in ("t_stat", "p_value"):
+            j -= 1
+        return _contrast(header[j]) and (j == k or j > 0)
+    if metrics.keys() & C.RETURN_METRICS and not _contrast(cells[0]):
+        ts = [(k, t) for k, t in ts if not compares(k)]
+        ps = [(k, p) for k, p in ps if not compares(k)]
+    src = None
+    if ts:
+        pick = next(((k, t) for k, t in ts if "alpha" in metrics and owner(k) == "alpha"), ts[0])
+        metrics["t_stat"], src = pick[1], pick[0]
+        if pick != ts[0]:                                  # the alpha's t: only the alpha's p goes with it
+            ps = [(k, p) for k, p in ps if k == pick[0] or owner(k) == "alpha"]
+    if ps:
+        metrics["p_value"] = ps[0][1]
+        src = ps[0][0] if src is None else src
+    for k in tcols:                                        # 'Slope, bp (t)': '+125 (2.15)'
+        if metrics and "t_stat" not in metrics:
+            t = _cell_stats(C._clean_md(cells[k]), header[k]).get("t_stat")
+            if t is not None:
+                metrics["t_stat"], src = t, k
+    return metrics, src
 
 
 def from_markdown_tables(text: str, rel: str, max_tables: int = 40, max_rows: int = 25) -> list[Experiment]:
@@ -222,22 +512,42 @@ def from_markdown_tables(text: str, rel: str, max_tables: int = 40, max_rows: in
             while j < len(lines) and TABLE_ROW.match(lines[j]):
                 body.append((j + 1, [c.strip() for c in TABLE_ROW.match(lines[j]).group(1).split("|")]))
                 j += 1
+            old = _old_cols([C._clean_md(h) for h in header])      # next to 'corrected' figures, the first run's
+            mcols = _result_cols(header, {k: n for k, n in mcols.items() if k not in old})
             strong = [k for k, n in mcols.items() if n not in ("n_obs", "volatility", "corr", "beta")]
             if strong:
                 tables += 1
+                vcol = next((k for k, h in enumerate(header) if k and VERDICT_HEADER.match(C._clean_md(h))), None)
+                # a column that names no statistic but says its brackets hold t ('Slope, bp (t)'): '+125 (2.15)'
+                tcols = [k for k, h in enumerate(header) if k and k not in mcols and k not in old and HEADER_T.search(h)]
+                rows = []
                 for ln, cells in body[:max_rows]:
                     if len(cells) != len(header):
                         continue
-                    metrics = {}
-                    for k, n in mcols.items():
-                        v = C.to_float(re.sub(r"[*_`]", "", cells[k]).split(" ")[0])
-                        if v is not None and n not in metrics and plausible_metric(n, v):
-                            metrics[n] = v
-                    label = re.sub(r"[*_`]", "", cells[0]) or f"row {ln}"
+                    metrics, src = _metric_row(cells, header, mcols, tcols)
                     if metrics:
-                        out.append(Experiment(name=f"{heading or 'Table'} — {label}"[:200], source_kind="report_table",
-                                              metrics=metrics, verdict=section_verdict(heading), location=rel, line=ln,
-                                              variant_of=heading or None, extra={"columns": header[:12]}))
+                        rows.append((ln, cells, metrics, src))
+                texts = [[C._clean_md(c) for c in cells] for _, cells, _, _ in rows]
+                # a second column of names ('| | Comparison | ...', '| H1 | Hypothesis | ...') joins the label
+                lcol = 1 if len(header) > 2 and 1 not in mcols and LABEL_HEADER.match(C._clean_md(header[1])) else None
+                extra = _distinguishing_cols(texts, [0] + ([lcol] if lcol else []), set(mcols) | {vcol}, header)
+                for (ln, cells, metrics, src), tx in zip(rows, texts):
+                    label = ": ".join(t for t in (re.sub(r"[*_`]", "", cells[0]), tx[lcol] if lcol else "") if t) or f"row {ln}"
+                    if extra:
+                        label += f" ({', '.join(_label_part(tx[j], header[j]) for j in extra)})"
+                    # a row whose only statistic is a t or p from a column that says whose ('ic_t', 'Holm p') says so
+                    col = C._clean_md(header[src]) if src is not None else ""
+                    if col and not set(metrics) - {"t_stat", "p_value", "n_obs"} and not BARE_STAT.fullmatch(_strip_unit(col)):
+                        label += f" — {col}"
+                    verdict = section_verdict(heading) or (table_verdict(C._clean_md(cells[vcol]))[0] if vcol is not None else None)
+                    out.append(Experiment(name=f"{heading or 'Table'} — {label}"[:200], source_kind="report_table",
+                                          metrics=metrics, verdict=verdict, location=rel, line=ln,
+                                          variant_of=heading or None, extra={"columns": header[:12]}))
+            elif body:
+                found = _inline_table(heading, header, body, mcols, rel, max_rows)
+                if found:
+                    tables += 1
+                    out += found
             i = j
             continue
         i += 1

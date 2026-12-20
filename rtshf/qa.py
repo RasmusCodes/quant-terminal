@@ -596,7 +596,13 @@ class Answerer:
                               LEFT JOIN projects p ON p.id=e.project_id LEFT JOIN documents d ON d.id=e.document_id
                               WHERE e.status='active' AND p.relevance='investment'""")
         passing, near, failing, untested, invalid, placebo = [], [], [], 0, 0, 0
-        returns = [r for r in rows if any(k in (loads(r["metrics"], {}) or {}) for k in ("alpha", "sharpe", "ann_return", "cagr", "ic", "ir"))]
+        def is_return(r):
+            # an IC from a forecast evaluation (of revenue, of margins) measures forecast skill, not a return after costs:
+            # the predictive question lists those
+            m = loads(r["metrics"], {}) or {}
+            return (any(k in m for k in ("alpha", "sharpe", "ann_return", "cagr", "ir"))
+                    or ("ic" in m and r["result_kind"] != "forecast_evaluation"))
+        returns = [r for r in rows if is_return(r)]
         # one result written to several files (a README summary and its report, a table and its CSV) counts once
         for r, m, copies in self._results(returns):
             why = self._result_outcome(copies, m)
@@ -611,6 +617,8 @@ class Answerer:
                 flags.add(f"fewer than {MIN_OBS} observations")
             sig, weak = self._significant(m)
             costs = "stated" if any(c["costs"] == "stated" for c in copies) else r["costs"]
+            if costs == "stated":
+                flags.discard("costs_not_stated")     # a generated table without words, its report states the costs
             item = (r, m, flags, costs)
             if not r["oos"]:
                 untested += 1

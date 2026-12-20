@@ -5,7 +5,7 @@ import re
 
 # ----------------------------------------------------------------------------------------- metrics
 METRIC_KEYS = {
-    "sharpe": r"sharpe(?:_?ratio)?", "sortino": r"sortino", "calmar": r"calmar", "alpha": r"alpha(?:_ann(?:ual)?)?",
+    "sharpe": r"sharpe(?:_?ratio)?", "sortino": r"sortino", "calmar": r"calmar", "alpha": r"alpha(?:_ann(?:ual)?)?|α",
     "t_stat": r"t_?stat(?:istic)?|tstat|t_value|nw_t|t_nw", "p_value": r"p_?val(?:ue)?|pval", "ic": r"ic|rank_?ic|mean_?ic",
     "ir": r"ir|info(?:rmation)?_?ratio", "hit_rate": r"hit_?rate|win_?rate|accuracy_?dir", "cagr": r"cagr",
     "ann_return": r"ann(?:ual(?:ized|ised)?)?_?ret(?:urn)?|mean_?ret(?:urn)?_?ann|return_?ann", "total_return": r"total_?ret(?:urn)?|cum(?:ulative)?_?ret(?:urn)?",
@@ -20,18 +20,41 @@ RETURN_METRICS = {"sharpe", "sortino", "calmar", "alpha", "cagr", "ann_return", 
 
 def metric_name(key: str, table: bool = False) -> str | None:
     """Map a column/key name to a metric. Bare one-letter names are ambiguous: in a results file 't' or 'T' is usually a
-    sample length or a time index, so they count as statistics only as lower-case table headers ('t', 'p')."""
+    sample length or a time index, so they count as statistics only as lower-case table headers ('t', 'p'). A table
+    header may also name a statistic per year ('Alpha/yr'), the t-statistic of the column before it ('Alpha t'), R², or
+    put a qualifier first ('Net Sharpe', 'Net ret/yr'); 'Gross ...' columns are left to the table's net ones."""
     raw = str(key).strip()
     if raw == "T" or raw == "N":
         return "n_obs"
     if raw in ("t", "p"):
         return ("t_stat" if raw == "t" else "p_value") if table else None
-    k = re.sub(r"[\s\-./()%]+", "_", raw.lower()).strip("_")
+    k = re.sub(r"[\s\-./()%]+", "_", raw.lower().replace("²", "2")).strip("_")
+    per_year = 0
+    if table:
+        # 'Net t', 'alpha_t', 'Newey-West t-stat'; not 'Price at t' (a time index), 'Cost r/t' (a round trip) or 'Reg T'
+        if re.search(r"[\s_\-]t(?:[-_ ]?stat(?:istic)?s?)?$", raw) and not re.search(r"(?:^|_)(?:at|on|to|from|time|date|day|step)_t", k):
+            return "t_stat"
+        if re.search(r"[\s_\-]p(?:[-_ ]?val(?:ue)?)?$", raw) and not re.search(r"(?:^|_)(?:ar|lag|order|top|at|even|implied|prob\w*)_p", k):
+            # 'alpha_p', 'Holm p'; not 'AR p' (a lag order), 'Break-even p' (a probability) or a model check, where a
+            # small p means the model failed ('MCS p', 'Kupiec p', 'Ljung-Box p')
+            if re.search(r"\b(?:mcs|kupiec|christoffersen|clustering|coverage|independence|ljung|box|jarque|bera|normality|"
+                         r"shapiro|adf|kpss|arch|lm|white|breusch|pagan|durbin|hausman|hosmer|lemeshow)\b", k.replace("_", " ")):
+                return None
+            return "p_value"
+        k, per_year = re.subn(r"_(?:yr|year|per_year|a_year|pa|p_a)$", "", k)
     k = re.sub(r"_(net|gross|oos|is|test|train|mean|median|est|estimate|annual|ann|pct|bps)$", "", k)
-    for name, rx in METRIC_KEY_RE.items():
-        if rx.match(k):
-            return name
-    return None
+    name = next((n for n, rx in METRIC_KEY_RE.items() if rx.match(k)), None)
+    if name is None and table:
+        # a qualifier before the statistic: 'Net Sharpe', 'OOS Sharpe', 'Avg IC', 'Net α/yr'; a return per year: 'Net ret/yr',
+        # 'Net/yr'. Not 'Gross Sharpe': before costs, and the table's net column states its result
+        base = re.sub(r"^(?:net|oos|out_of_sample|avg|average|mean|median|annuali[sz]ed)_", "", k)
+        name = next((n for n, rx in METRIC_KEY_RE.items() if rx.match(base)), None) if base != k else None
+        if name in ("turnover", "n_obs"):                  # 'median_turnover', 'mean_trades': descriptions, not results
+            name = None
+        if name is None and per_year and re.fullmatch(r"(?:net_)?(?:net|ret|returns?)", k):
+            name = "ann_return"
+    # 'Trades/yr' is a rate, not a sample size; 'turnover/yr' columns stand in tables of costs, not of results
+    return None if per_year and name in ("n_obs", "turnover") else name
 
 
 NUM = r"[-+−–]?\d+(?:[.,]\d+)?"
@@ -40,12 +63,12 @@ TEXT_METRICS = [
     ("t_stat", re.compile(r"(?:\bt-stat(?:istic)?s?\s*(?:of|=|:)?\s*|\(t\s*[=:]?\s*|\bt\s*=\s*|[,;]\s*t\s+)(" + NUM + r")(?![\d%])", re.I)),
     ("p_value", re.compile(r"(?:\bp-value\s*(?:of|=|:|<)?\s*|\bp\s*[=<]\s*|\(p\s*[=<]?\s*|\bH\d+[a-z]?\s+p\s+|[,;]\s*p\s+)(0?\.\d+|1\.0+)(?![\d%])", re.I)),
     ("alpha", re.compile(r"\balpha\s*(?:of|is|was|=|:)?\s*(" + NUM + r")\s*%", re.I)),
-    ("ic", re.compile(r"\b(?:rank\s+)?IC\s*(?:of|=|:)?\s*(" + NUM + r")", 0)),
+    ("ic", re.compile(r"\b(?:rank\s+)?IC\b\s*(?:of|=|:)?\s*(" + NUM + r")", 0)),      # not 'BOOK-IC1', a name
     ("hit_rate", re.compile(r"\b(?:hit|win)\s+rate\s*(?:of|=|:)?\s*(" + NUM + r")\s*%", re.I)),
     ("cagr", re.compile(r"\bCAGR\s*(?:of|=|:)?\s*(" + NUM + r")\s*%", re.I)),
     ("max_drawdown", re.compile(r"\b(?:max(?:imum)?\s+)?drawdown\s*(?:of|=|:)?\s*(" + NUM + r")\s*%", re.I)),
     ("brier", re.compile(r"\bbrier(?:\s+score)?\s*(?:of|=|:)?\s*(" + NUM + r")", re.I)),
-    ("r2", re.compile(r"\bR(?:²|\^2|2)\s*(?:of|=|:)?\s*(" + NUM + r")", 0)),
+    ("r2", re.compile(r"\bR(?:²|\^2|2(?!\d))\s*(?:of|=|:)?\s*(" + NUM + r")", 0)),   # not 'R2000'
     ("ann_return", re.compile(r"(" + NUM + r")\s*%\s*(?:a|per|each)\s+year", re.I)),
 ]
 
