@@ -92,33 +92,48 @@ class Searcher:
         n = np.linalg.norm(v)
         return v / n if n > 0 else None
 
-    def bm25(self, query: str, limit: int = 200) -> list[tuple[int, float]]:
+    @staticmethod
+    def _in_projects(project_ids: set[int]) -> tuple[str, list]:
+        """SQL for the chunks of the given projects, and its parameters."""
+        return (f"SELECT c.id FROM chunks c JOIN documents d ON d.id=c.document_id WHERE d.project_id IN "
+                f"({','.join('?' * len(project_ids))})", sorted(project_ids))
+
+    def bm25(self, query: str, limit: int = 200, project_ids: set[int] | None = None) -> list[tuple[int, float]]:
         terms = [t for t in FTS_SAFE.sub(" ", query).split() if len(t) > 1]
         if not terms:
             return []
         q = " OR ".join(f'"{t}"' for t in terms[:20])
+        scope, params = "", []
+        if project_ids:
+            sql, params = self._in_projects(project_ids)
+            scope = f" AND rowid IN ({sql})"
         try:
-            rows = self.db.all("SELECT rowid, bm25(chunk_fts, 2.0, 1.5, 1.0) AS s FROM chunk_fts WHERE chunk_fts MATCH ? "
-                               "ORDER BY s LIMIT ?", (q, limit))
+            rows = self.db.all(f"SELECT rowid, bm25(chunk_fts, 2.0, 1.5, 1.0) AS s FROM chunk_fts WHERE chunk_fts MATCH ?{scope} "
+                               "ORDER BY s LIMIT ?", (q, *params, limit))
         except Exception as exc:
             log.warning("fts query failed: %s", exc)
             return []
         return [(r["rowid"], -r["s"]) for r in rows]
 
-    def dense(self, query: str, limit: int = 200) -> list[tuple[int, float]]:
+    def dense(self, query: str, limit: int = 200, project_ids: set[int] | None = None) -> list[tuple[int, float]]:
         v = self.encode(query)
         if v is None:
             return []
         sims = self._Z @ v
+        ids = self._model["ids"]
+        if project_ids:
+            sql, params = self._in_projects(project_ids)
+            sims = np.where(np.isin(ids, [r[0] for r in self.db.all(sql, params)]), sims, -1.0)
         idx = np.argpartition(-sims, min(limit, len(sims) - 1))[:limit]
         idx = idx[np.argsort(-sims[idx])]
-        ids = self._model["ids"]
         return [(int(ids[i]), float(sims[i])) for i in idx if sims[i] > 0.05]
 
     def search(self, query: str, limit: int = 20, project_ids: set[int] | None = None, doc_types: set[str] | None = None,
                entity_ids: set[int] | None = None, visibility: str | None = None, include_superseded: bool = False) -> list[dict]:
-        bm = self.bm25(query)
-        de = self.dense(query)
+        # a search within projects ranks their passages only: filtering the overall top 200 afterwards could leave a
+        # small project's passages out
+        bm = self.bm25(query, project_ids=project_ids)
+        de = self.dense(query, project_ids=project_ids)
         k = 60.0
         fused: dict[int, Hit] = {}
         for rank, (cid, s) in enumerate(bm):

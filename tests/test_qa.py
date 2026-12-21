@@ -1,4 +1,5 @@
-"""Questions: companies named by the first word of their name, results their author set aside, repeated passages."""
+"""Questions: companies named by the first word of their name, results their author set aside, repeated passages, and
+searches within a project the question names."""
 import json
 
 from rtshf import config
@@ -245,3 +246,54 @@ def test_a_passage_repeated_in_an_assembled_report_is_shown_once(tmp_path, monke
     hits = Searcher(db, s).search("Acme widget gross margin", limit=10)
     texts = [h["text"].strip() for h in hits]
     assert texts.count(text) == 1 and len(hits) == 2
+
+
+def _passage(db, cid, doc, text):
+    db.insert("chunks", {"id": cid, "document_id": doc, "seq": cid, "heading": "Results", "text": text})
+    db.execute("INSERT INTO chunk_fts(rowid, title, heading, text) VALUES(?,?,?,?)", (cid, f"doc {doc}", "Results", text))
+
+
+def _projects_to_search(db):
+    """gadget-lab has one long note that names gadget margins once; news-bot has 240 short passages about little else."""
+    for pid, slug, status in ((1, "gadget-lab", None), (2, "news-bot", None), (3, "ev", None), (4, "orbit-desk", None),
+                              (5, "gadget-lab-v2", None), (6, "old-gadgets", "removed")):
+        db.insert("projects", {"id": pid, "slug": slug, "name": slug.replace("-", " ").capitalize(), "relevance": "investment",
+                               "status": status})
+    _doc(db, 1, "gadget_lab/findings.md", doc_type="research_note", pid=1)
+    _doc(db, 2, "reports/gadget_digest.md", doc_type="automated_report", pid=2)
+    _doc(db, 3, "ev/notes.md", doc_type="research_note", pid=3)
+    _doc(db, 4, "orbit_desk/notes.md", doc_type="research_note", pid=4)
+    _passage(db, 1, 1, "The walk-forward test found that the gadget margin signal ranks next-quarter returns, though the "
+                       "spread is small once trading costs are counted and the sample is short.")
+    for i in range(240):
+        _passage(db, 100 + i, 2, f"Gadget margin, gadget margin: digest item {i}.")
+    for i in range(300):
+        _passage(db, 1000 + i, 3, f"Unrelated filler passage {i} about weather and freight.")
+    _passage(db, 2000, 4, "Quarterly widget pricing notes.")
+
+
+def test_a_search_within_a_project_is_not_crowded_out_by_other_projects(tmp_path, monkeypatch):
+    s = _settings(tmp_path, monkeypatch)
+    db = DB(s.db_path)
+    _projects_to_search(db)
+    sr = Searcher(db, s)
+    assert {h["project"] for h in sr.search("gadget margin", limit=10)} == {"news-bot"}
+    assert [h["chunk_id"] for h in sr.search("gadget margin", limit=10, project_ids={1})] == [1]
+
+
+def test_a_question_that_names_a_project_is_answered_from_its_documents(tmp_path, monkeypatch):
+    s = _settings(tmp_path, monkeypatch)
+    db = DB(s.db_path)
+    _projects_to_search(db)
+    a = Answerer(db, s)
+    res = a.answer("What did gadget-lab find about the gadget margin?", use_llm=False)
+    assert res["intent"] == "search" and "Most relevant passages in Gadget lab for" in res["answer"]
+    assert "walk-forward test" in res["answer"] and "digest item" not in res["answer"] and not res["notes"]
+    res = a.answer("What did orbit-desk find about freight?", use_llm=False)        # nothing in that project matches
+    assert res["notes"] == ["Nothing in Orbit desk matches the question, so these passages come from all projects."]
+    assert "Most relevant passages for" in res["answer"] and "Unrelated filler" in res["answer"]
+    assert a.detect("What did the gadget lab find?")["projects"] == [1]
+    assert a.detect("What did gadget-lab-v2 find?")["projects"] == [5]            # not also gadget-lab
+    assert a.detect("Compare gadget-lab-v2 with gadget-lab")["projects"] == [5, 1]
+    assert a.detect("Which EV notes mention gadgets?")["projects"] == []          # two letters: an abbreviation
+    assert a.detect("What did old-gadgets find?")["projects"] == []               # a removed project

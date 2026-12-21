@@ -130,10 +130,15 @@ class Answerer:
         for k, (s, _) in sorted(self.tax.score_themes(q).items(), key=lambda kv: -kv[1][0]):
             if k not in themes and s >= 1.0:
                 themes.append(k)
-        projects = []
-        for p in self.db.all("SELECT id, slug, name FROM projects"):
-            if re.search(r"\b" + re.escape(p["slug"].replace("-", " ")) + r"\b", q.lower().replace("-", " ")):
+        # a project named in full, longest name first so that 'widget-lab-v2' is not also 'widget-lab'; not one named by
+        # two letters ('ev'), which reads as an abbreviation
+        projects, text = [], q.lower().replace("-", " ")
+        for p in sorted(self.db.all("SELECT id, slug FROM projects WHERE COALESCE(status, '') != 'removed' AND length(slug) > 2"),
+                        key=lambda r: -len(r["slug"])):
+            rx = r"\b" + re.escape(p["slug"].replace("-", " ")) + r"\b"
+            if re.search(rx, text):
                 projects.append(p["id"])
+                text = re.sub(rx, " ", text)
         data = list(self.tax.find_data_sources(q))
         km = DATA_KIND.search(q)
         if km:
@@ -792,12 +797,20 @@ class Answerer:
         return {"answer": "\n".join(lines), "evidence": ev, "notes": notes}
 
     def h_search(self, q, ents):
-        ps = self._passages(q, 10)
-        ev, lines = [], [f"Most relevant passages for: _{q}_"]
-        for psg in ps:
+        # a question that names a project ('What did widget-lab find?') is answered from that project's documents
+        pids = set(ents.get("projects") or [])
+        names = [r[0] for r in self.db.all(f"SELECT name FROM projects WHERE id IN ({','.join('?' * len(pids))}) ORDER BY name",
+                                           sorted(pids))] if pids else []
+        ps = self._passages(q, 10, project_ids=pids) if pids else []
+        notes = []
+        if pids and not ps:
+            notes.append(f"Nothing in {', '.join(names)} matches the question, so these passages come from all projects.")
+        scope = " in " + ", ".join(names) if ps else ""
+        ev, lines = [], [f"Most relevant passages{scope} for: _{q}_"]
+        for psg in ps or self._passages(q, 10):
             lines.append(f"- **{psg['project']}** / {psg['title']}" + (f" › {psg['heading'].split(' > ')[-1]}" if psg.get("heading") else "")
                          + f": {truncate(psg['text'], 220)}{_auto_tag(psg)} " + self._cite(ev, psg))
-        return {"answer": "\n".join(lines), "evidence": ev}
+        return {"answer": "\n".join(lines), "evidence": ev, "notes": notes}
 
 
 def answer(db: DB, settings, question: str, use_llm: bool | None = None) -> dict:
