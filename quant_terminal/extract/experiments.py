@@ -15,7 +15,21 @@ import yaml
 
 from . import common as C
 
-SYNTHETIC = re.compile(r"(synthetic|toy world|toy data|fictional|made-up data|simulated data|no real data)", re.I)
+# Synthetic data. A result is synthetic when its own row, heading path, sentence or file says so ('Synthetic checks >
+# Strong signal', a 'Data: synthetic' cell, 'runs/syn-walk/summary.csv'): a real-data study often reports synthetic
+# controls, tests or examples beside its main results. (A synthetic long or forward is an options position, not data.)
+SYNTHETIC = re.compile(r"(synthetic(?![ -](?:long|short|forwards?|futures?|positions?|calls?|puts?|stock|straddles?))|"
+                       r"toy[- ]world|toy data|fictional|made-up data|simulated data|no real data|\bplanted\b|known truth|"
+                       r"(?<![a-z])syn(?![a-z]))", re.I)
+# A whole document is synthetic only when it says so as a whole: a toy world or made-up data, a callout
+# ('> **Synthetic data.** ...') or a sentence about all its data or results ('All results are on the synthetic ...',
+# 'These figures come from ... a simulated exchange'). 'Tests run on synthetic data' says nothing about its results.
+DOC_SYNTHETIC = re.compile(r"(toy[- ]world|toy data|fictional|made-up data|no real data)|"
+                           r"^[ \t]*>[^\n]{0,200}\bsynthetic\b|"
+                           r"\ball (?:of )?(?:the |its )?(?:data|results?|numbers|matches|experiments|figures)\b[^.\n]{0,40}"
+                           r"\b(?:synthetic|simulated)\b|"
+                           r"\b(?:these|the) (?:numbers|results|figures) (?:describe|come from|are from)\b[^.\n]{0,60}"
+                           r"\b(?:synthetic|simulated)\b", re.I | re.M)
 SIMULATION = re.compile(r"(simulat\w+|agent-based|monte carlo|discrete-event)", re.I)
 LIVE = re.compile(r"(live trading|live results?|real money|real-money|in production)", re.I)
 PAPER = re.compile(r"(paper[- ]trad\w+|forward test\w*|shadow trad\w+)", re.I)
@@ -59,7 +73,7 @@ class Experiment:
 def doc_context(text: str) -> dict:
     t = text[:200_000]
     kind = "statistical_study"
-    if SYNTHETIC.search(t):
+    if DOC_SYNTHETIC.search(t):
         kind = "synthetic_demo"
     elif LIVE.search(t) and not re.search(r"no live|not live|never (?:trade|traded) live|nothing here .* order", t, re.I):
         kind = "live"
@@ -82,6 +96,22 @@ def doc_context(text: str) -> dict:
     return {"result_kind": kind, "oos": bool(OOS.search(t)) and not IN_SAMPLE_ONLY.search(t), "costs": costs,
             "periods": C.periods(t), "limitations": lim,
             "preregistered": bool(re.search(r"pre-?registered|preregistered", t, re.I))}
+
+
+def synthetic_result(*texts: str | None) -> bool:
+    """A result's own words (row, heading path, sentence, file path) say that its data are synthetic."""
+    return bool(SYNTHETIC.search(" ".join(t for t in texts if t)))
+
+
+def result_kind(e: Experiment, doc_kind: str | None) -> str | None:
+    """The kind of result its document (or its file) states, unless the result's own words say its data are synthetic."""
+    x = e.extra or {}
+    explicit = (x.get("explicit") or {}).get("result_kind")
+    if explicit:
+        return explicit
+    if synthetic_result(e.name, x.get("statement"), x.get("row"), e.variant_of, x.get("section"), e.location):
+        return "synthetic_demo"
+    return doc_kind
 
 
 # ----------------------------------------------------------------------------------------- results files
@@ -410,7 +440,8 @@ def _inline_table(heading: str, header: list[str], body: list, mcols: dict, rel:
             out.append(Experiment(name=f"{heading or 'Table'} — {label}{col}"[:200], source_kind="report_table", metrics=metrics,
                                   hypothesis=hyp.group(1).upper() if hyp else None, verdict=row_verdict or verdict,
                                   location=rel, line=ln, variant_of=heading or None,
-                                  extra={"columns": header[:12], "statement": f"{label}{f' ({clean[j]})' if col else ''}: {texts[j]}"[:600]}))
+                                  extra={"columns": header[:12], "statement": f"{label}{f' ({clean[j]})' if col else ''}: {texts[j]}"[:600],
+                                         "row": " | ".join(texts)}))
     return out
 
 
@@ -498,12 +529,18 @@ def from_markdown_tables(text: str, rel: str, max_tables: int = 40, max_rows: in
     lines = text.splitlines()
     out: list[Experiment] = []
     heading = ""
+    path: list[tuple[int, str]] = []          # the headings a table sits under ('5. Synthetic checks > 5.1 Strong signal')
+    fenced = False
     i, tables = 0, 0
     while i < len(lines) and tables < max_tables:
         line = lines[i]
-        hm = re.match(r"^#{1,5}\s+(.+)", line)
+        if re.match(r"^\s*(?:```|~~~)", line):
+            fenced = not fenced
+        hm = re.match(r"^(#{1,5})\s+(.+)", line)
         if hm:
-            heading = hm.group(1).strip()
+            heading = hm.group(2).strip()
+            if not fenced:                    # (a '# comment' in a code block is no heading)
+                path = [(n, h) for n, h in path if n < len(hm.group(1))] + [(len(hm.group(1)), heading)]
         if TABLE_ROW.match(line) and i + 1 < len(lines) and re.match(r"^\s*\|?\s*:?-{2,}", lines[i + 1]):
             header = [c.strip() for c in TABLE_ROW.match(line).group(1).split("|")]
             mcols = {j: C.metric_name(_strip_unit(h), table=True) for j, h in enumerate(header) if C.metric_name(_strip_unit(h), table=True)}
@@ -541,10 +578,13 @@ def from_markdown_tables(text: str, rel: str, max_tables: int = 40, max_rows: in
                         label += f" — {col}"
                     verdict = section_verdict(heading) or (table_verdict(C._clean_md(cells[vcol]))[0] if vcol is not None else None)
                     out.append(Experiment(name=f"{heading or 'Table'} — {label}"[:200], source_kind="report_table",
-                                          metrics=metrics, verdict=verdict, location=rel, line=ln,
-                                          variant_of=heading or None, extra={"columns": header[:12]}))
+                                          metrics=metrics, verdict=verdict, location=rel, line=ln, variant_of=heading or None,
+                                          extra={"columns": header[:12], "section": " > ".join(h for _, h in path),
+                                                 "row": " | ".join(tx)}))
             elif body:
                 found = _inline_table(heading, header, body, mcols, rel, max_rows)
+                for x in found:
+                    x.extra["section"] = " > ".join(h for _, h in path)
                 if found:
                     tables += 1
                     out += found
@@ -581,7 +621,8 @@ def from_text(chunks: list, rel: str) -> list[Experiment]:
             out.append(Experiment(name=name, source_kind="hypothesis" if hm else "text", metrics=metrics,
                                   hypothesis=hm.group(1).upper() if hm else None,
                                   verdict=unusable or (_norm_verdict(hm.group(2)) if hm else None), location=rel,
-                                  line=(ch.line_start or 1) + off, extra={"statement": C._clean_md(stmt)[:600]}))
+                                  line=(ch.line_start or 1) + off,
+                                  extra={"statement": C._clean_md(stmt)[:600], "section": ch.heading or ""}))
     return out[:60]
 
 

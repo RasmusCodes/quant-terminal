@@ -443,11 +443,15 @@ def _apply_experiment_source(db: DB, project_id: int, manifest: dict) -> bool:
 
 
 def _contextualise_result_experiments(db: DB, project_id: int, text: str, flags: list) -> None:
-    """Results-file experiments carry no prose; give them the project's documented context (marked as such)."""
+    """Results-file experiments carry no prose; give them the project's documented context (marked as such). A file is
+    synthetic when its own name or path says so ('tables/synthetic_runs.csv') or the documents say all their data are."""
     ctxd = X.doc_context(text)
-    for e in db.all("SELECT id, flags, metrics FROM experiments WHERE project_id=? AND source_kind='results_file' AND status='active'",
-                    (project_id,)):
-        fl = [f for f in (loads(e["flags"], []) or []) if f.get("flag") not in ("costs_not_stated", "in_sample_only")]
+    for e in db.all("SELECT id, name, location, flags, metrics FROM experiments WHERE project_id=? AND source_kind='results_file' "
+                    "AND status='active'", (project_id,)):
+        kind = "synthetic_demo" if X.synthetic_result(e["name"], e["location"]) else ctxd["result_kind"]
+        fl = [f for f in (loads(e["flags"], []) or []) if f.get("flag") not in ("costs_not_stated", "in_sample_only", "synthetic_data")]
+        if kind == "synthetic_demo":
+            fl.append({"flag": "synthetic_data", "status": "detected", "detail": "Results come from synthetic data."})
         metrics = loads(e["metrics"], {}) or {}
         has_return = any(k in metrics for k in ("sharpe", "alpha", "cagr", "ann_return", "total_return", "pnl"))
         if has_return and not ctxd["costs"]:
@@ -456,7 +460,7 @@ def _contextualise_result_experiments(db: DB, project_id: int, text: str, flags:
             fl.append({"flag": "in_sample_only", "status": "possible", "detail": "No out-of-sample language in the project's documents."})
         repro = {"oos_scope": "document" if ctxd["oos"] else None, "context": "project documents"}
         db.execute("UPDATE experiments SET result_kind=?, costs=?, periods=?, flags=?, reproducibility=? WHERE id=?",
-                   (ctxd["result_kind"], ctxd["costs"], dumps(ctxd["periods"]), dumps(fl), dumps(repro), e["id"]))
+                   (kind, ctxd["costs"], dumps(ctxd["periods"]), dumps(fl), dumps(repro), e["id"]))
     proj_flags = [f for f in flags if f.get("status") in ("possible", "review")]
     if proj_flags:
         for e in db.all("SELECT id, flags FROM experiments WHERE project_id=? AND status='active'", (project_id,)):

@@ -333,7 +333,8 @@ def store_experiment(ctx: Ctx, e: X.Experiment, project_id, doc_id, doc_key: str
     if n:
         fp = sha1(fp, n)
     flags = []
-    if ctxd.get("result_kind") == "synthetic_demo":
+    kind = X.result_kind(e, ctxd.get("result_kind"))      # synthetic when the document says so, or this result does
+    if kind == "synthetic_demo":
         flags.append({"flag": "synthetic_data", "status": "detected", "detail": "Results come from synthetic data."})
     has_return = any(k in e.metrics for k in ("sharpe", "alpha", "cagr", "ann_return", "total_return", "pnl", "sortino"))
     if has_return and not ctxd.get("costs"):
@@ -347,7 +348,7 @@ def store_experiment(ctx: Ctx, e: X.Experiment, project_id, doc_id, doc_key: str
     sig = {k: e.metrics[k] for k in ("t_stat", "p_value") if k in e.metrics}
     row = {"fingerprint": fp, "project_id": project_id, "document_id": doc_id, "name": e.name[:300], "hypothesis": e.hypothesis,
            "statement": (e.extra or {}).get("statement") or None,
-           "result_kind": ctxd.get("result_kind"), "datasets": None, "periods": dumps(ctxd.get("periods") or []),
+           "result_kind": kind, "datasets": None, "periods": dumps(ctxd.get("periods") or []),
            "oos": int(explicit_oos), "costs": ctxd.get("costs"), "significance": dumps(sig), "verdict": e.verdict,
            "metrics": dumps(e.metrics), "limitations": ctxd.get("limitations"),
            "reproducibility": dumps({"preregistered": ctxd.get("preregistered"), "oos_scope": oos_scope}), "flags": dumps(flags),
