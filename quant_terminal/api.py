@@ -16,7 +16,7 @@ WEB = REPO / "web"
 
 
 def create_app(settings) -> FastAPI:
-    app = FastAPI(title="RTS HF quant terminal", docs_url="/api/docs", redoc_url=None)
+    app = FastAPI(title="Quant terminal", docs_url="/api/docs", redoc_url=None)
     state = {"sync": None}
 
     def db() -> DB:
@@ -182,7 +182,7 @@ def create_app(settings) -> FastAPI:
         d = db()
         return {"mode": settings.mode, "owner": settings.owner, "website": settings.website_url,
                 "workspace_roots": [str(p) for p in settings.workspace_roots()],
-                "sync": settings.get("sync"), "llm": {**(settings.get("llm") or {}), "credentials": __import__("rtshf.llm", fromlist=["x"]).credentials_available()},
+                "sync": settings.get("sync"), "llm": {**(settings.get("llm") or {}), "credentials": __import__("quant_terminal.llm", fromlist=["x"]).credentials_available()},
                 "portfolio": settings.get("portfolio"), "signal_sources": [dict(r) for r in d.all("SELECT key, path, status, confidence, rows FROM signal_sources")],
                 "audit": [dict(r) for r in d.all("SELECT * FROM audit_log ORDER BY id DESC LIMIT 50")]}
 

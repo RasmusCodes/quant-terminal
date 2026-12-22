@@ -1,7 +1,7 @@
 """Static public build: the same UI over JSON files, built ONLY from a public-mode database, then privacy-scanned.
 
 The scan fails the build (and removes the output) if it finds local paths, e-mail addresses, credential patterns,
-broker account markers or the name of any private repository. Private-repo names come from RTS_PRIVATE_DENYLIST
+broker account markers or the name of any private repository. Private-repo names come from QUANT_TERMINAL_PRIVATE_DENYLIST
 (comma list) and, when run on the owner's machine, from the private database.
 """
 from __future__ import annotations
@@ -45,8 +45,8 @@ def _safe(name: str) -> str:
 
 
 def denylist(settings) -> set[str]:
-    names = {x.strip().lower() for x in os.environ.get("RTS_PRIVATE_DENYLIST", "").split(",") if x.strip()}
-    priv_db = settings.data_dir.parent / "private" / "rtshf.db"
+    names = {x.strip().lower() for x in os.environ.get("QUANT_TERMINAL_PRIVATE_DENYLIST", "").split(",") if x.strip()}
+    priv_db = settings.data_dir.parent / "private" / "quant_terminal.db"
     if priv_db.exists():
         try:
             pdb = DB(priv_db)
@@ -112,7 +112,7 @@ def export_static(settings, out_dir: str = "site", preview_private: bool = False
         shutil.rmtree(out)
     shutil.copytree(REPO / "web", out)
     idx = (out / "index.html").read_text(encoding="utf-8")
-    idx = idx.replace("<script>try{", "<script>window.RTS_STATIC=true;</script>\n  <script>try{", 1)
+    idx = idx.replace("<script>try{", "<script>window.QT_STATIC=true;</script>\n  <script>try{", 1)
     (out / "index.html").write_text(idx, encoding="utf-8")
     (out / ".nojekyll").write_text("", encoding="utf-8")
     db = DB(settings.db_path)

@@ -160,7 +160,7 @@ def profile_project(db: DB, tax: Taxonomy, project_id: int, overrides: dict, roo
         "theses": int(db.scalar("SELECT COUNT(*) FROM theses WHERE project_id=? AND status='active'", (project_id,), 0)),
         "signal_sources": int(db.scalar("SELECT COUNT(*) FROM signal_sources WHERE project_id=? AND status='active'", (project_id,), 0)),
         "preregistered": bool(re.search(r"pre-?registered|preregistered", readme_text + report_text, re.I)),
-        "manifest": any(p.endswith(("rts.yaml", "rts.yml")) for p in paths),
+        "manifest": any(p.endswith(("quant-terminal.yaml", "quant-terminal.yml")) for p in paths),
         "pinned_requirements": any(p.endswith(("requirements.txt", "requirements-lock.txt", "cargo.lock", "pyproject.toml")) for p in paths),
     }
     # research-practice flags at project level
@@ -190,7 +190,7 @@ def profile_project(db: DB, tax: Taxonomy, project_id: int, overrides: dict, roo
               "technologies": dumps(technologies), "data_sources": dumps(data_sources), "capabilities": dumps(caps),
               "visibility": vis, "repo_url": repo["url"] if repo else None, "status": status,
               "last_activity": last_activity or None, "last_synced": now_iso()}
-    # optional SDK manifest (rts.yaml at the project root) states what the project is; config overrides win over it
+    # optional SDK manifest (quant-terminal.yaml at the project root) states what the project is; config overrides win over it
     manifest = _manifest(db, sources, root_of_source)
     if manifest:
         if manifest.get("category") in tax.categories:
@@ -209,7 +209,7 @@ def profile_project(db: DB, tax: Taxonomy, project_id: int, overrides: dict, roo
                 db.execute("""INSERT INTO relations(src_kind,src_id,predicate,dst_kind,dst_id,weight,basis,evidence,created_at,updated_at)
                               VALUES('project',?,'covers','company',?,1.0,'manual',?,?,?) ON CONFLICT(src_kind,src_id,predicate,dst_kind,dst_id)
                               DO UPDATE SET basis='manual', updated_at=excluded.updated_at""",
-                           (project_id, eid, dumps({"from": "rts.yaml"}), now_iso(), now_iso()))
+                           (project_id, eid, dumps({"from": "quant-terminal.yaml"}), now_iso(), now_iso()))
     ov = (overrides.get("projects") or {}).get(proj["slug"]) or {}
     for k in ("category", "relevance", "summary", "name", "status"):
         if ov.get(k):
@@ -318,7 +318,7 @@ def _manifest(db: DB, sources, root_of_source) -> dict:
         root = root_of_source(s)
         if not root:
             continue
-        for name in ("rts.yaml", "rts.yml"):
+        for name in ("quant-terminal.yaml", "quant-terminal.yml"):
             p = Path(root) / name
             if p.exists():
                 try:
@@ -427,7 +427,7 @@ def _summary(page, page_text, descs, readme_text, db, project_id) -> str:
 
 
 def _apply_experiment_source(db: DB, project_id: int, manifest: dict) -> bool:
-    """rts.yaml `experiments: sdk_only`: the project's own SDK log (results/rts_experiments.json) is its experiment list.
+    """quant-terminal.yaml `experiments: sdk_only`: the project's own SDK log (results/terminal_experiments.json) is its experiment list.
     Results the terminal would otherwise infer for it (prose, report tables, other results files) keep their rows with
     status 'replaced', so they are neither shown nor counted. Applied in both directions on every profile, and only while
     at least one SDK entry is active, so a missing or unreadable log never hides everything. True if any row changed."""

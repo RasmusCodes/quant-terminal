@@ -1,8 +1,8 @@
 import json
 
-from rtshf import assistant as A
-from rtshf import health as H
-from rtshf.db import DB
+from quant_terminal import assistant as A
+from quant_terminal import health as H
+from quant_terminal.db import DB
 
 
 class _Settings:
@@ -262,7 +262,7 @@ def test_a_connection_closed_by_the_coverage_rules_says_why(tmp_path):
 def test_a_transient_github_failure_is_retried(monkeypatch):
     from types import SimpleNamespace
 
-    from rtshf.connectors import github as GH
+    from quant_terminal.connectors import github as GH
     calls = []
 
     def fake_run(args, timeout=180, cwd=None):

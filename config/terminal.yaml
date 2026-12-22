@@ -1,4 +1,4 @@
-# RTS HF quant terminal - default settings.
+# Quant terminal - default settings.
 # This file is public-safe: it holds no paths, names of private repositories or credentials.
 # Machine-specific settings go in config/local.yaml (git-ignored), which is merged over this file.
 

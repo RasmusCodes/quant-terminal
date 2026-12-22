@@ -11,7 +11,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Iterable
 
-log = logging.getLogger("rtshf")
+log = logging.getLogger("quant_terminal")
 
 
 def setup_logging(level: str = "INFO") -> None:
@@ -189,7 +189,7 @@ def parse_date(text: str | None) -> str | None:
 class HttpClient:
     """requests wrapper with retries, backoff and a polite identifying User-Agent (no personal data)."""
 
-    def __init__(self, user_agent: str = "rts-quant-terminal/0.1 (+https://github.com/RasmusCodes)", timeout: int = 30,
+    def __init__(self, user_agent: str = "quant-terminal/0.1 (+https://github.com/RasmusCodes)", timeout: int = 30,
                  retries: int = 3, backoff: float = 1.5):
         import requests  # local import keeps CLI start fast
 

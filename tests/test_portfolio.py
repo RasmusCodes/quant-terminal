@@ -4,10 +4,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from rtshf.db import DB
-from rtshf.portfolio import analytics as A
-from rtshf.portfolio import importers, paper, prices as PX
-from rtshf.portfolio.store import ensure_portfolio, sniff_book
+from quant_terminal.db import DB
+from quant_terminal.portfolio import analytics as A
+from quant_terminal.portfolio import importers, paper, prices as PX
+from quant_terminal.portfolio.store import ensure_portfolio, sniff_book
 
 
 @pytest.fixture()

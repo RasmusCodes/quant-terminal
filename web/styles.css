@@ -1,4 +1,4 @@
-/* RTS Quant Terminal. Chart colours are the dataviz reference palette (validated light + dark). */
+/* Quant Terminal. Chart colours are the dataviz reference palette (validated light + dark). */
 :root {
   color-scheme: light;
   --page: #f9f9f7; --surface: #fcfcfb; --surface-2: #f3f2ee; --ink: #0b0b0b; --ink-2: #52514e; --muted: #898781;

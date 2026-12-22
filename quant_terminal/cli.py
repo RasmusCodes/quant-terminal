@@ -1,4 +1,4 @@
-"""Command line: python -m rtshf <command>."""
+"""Command line: python -m quant_terminal <command>."""
 from __future__ import annotations
 
 import argparse
@@ -10,7 +10,7 @@ from .util import setup_logging
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="rtshf", description="RTS HF quant terminal")
+    ap = argparse.ArgumentParser(prog="quant_terminal", description="Quant terminal")
     ap.add_argument("--mode", choices=["private", "public"], default=None, help="private (local, everything) or public (public sources only)")
     ap.add_argument("--data-dir", default=None)
     ap.add_argument("-v", "--verbose", action="store_true")

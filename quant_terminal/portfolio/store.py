@@ -33,9 +33,9 @@ def ensure_portfolio(db: DB, key: str, name: str, kind: str, base_currency: str 
 
 # ----------------------------------------------------------------------------------------- website ledger adapter
 def _load_module(path: Path):
-    spec = importlib.util.spec_from_file_location("rts_portfolio_history", path)
+    spec = importlib.util.spec_from_file_location("qt_portfolio_history", path)
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["rts_portfolio_history"] = mod
+    sys.modules["qt_portfolio_history"] = mod
     spec.loader.exec_module(mod)
     return mod
 

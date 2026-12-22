@@ -1,9 +1,9 @@
-from rtshf.extract import common as C
-from rtshf.extract import experiments as X
-from rtshf.extract import findings as F
-from rtshf.extract import signals_sniffer as S
-from rtshf.extract import theses as T
-from rtshf.textproc import chunk_text, parse_markdown
+from quant_terminal.extract import common as C
+from quant_terminal.extract import experiments as X
+from quant_terminal.extract import findings as F
+from quant_terminal.extract import signals_sniffer as S
+from quant_terminal.extract import theses as T
+from quant_terminal.textproc import chunk_text, parse_markdown
 
 
 def test_text_metrics():
@@ -217,7 +217,7 @@ def test_table_rows_take_the_alpha_t_the_net_column_and_their_own_p():
 
 def test_results_file_json():
     raw = '[{"name": "momentum", "metrics": {"sharpe": 0.8, "t_stat": 2.4}, "oos": true, "costs": "stated"}]'
-    exps, strategies = X.from_results_file("results/rts_experiments.json", "json", raw)
+    exps, strategies = X.from_results_file("results/terminal_experiments.json", "json", raw)
     assert exps[0].metrics == {"sharpe": 0.8, "t_stat": 2.4}
     assert exps[0].extra["explicit"]["oos"] is True
 
@@ -269,7 +269,7 @@ def test_a_results_file_states_its_own_verdict():
 
 
 def test_an_entry_price_is_not_a_price_target():
-    from rtshf.extract import finmodels as M
+    from quant_terminal.extract import finmodels as M
     rows = [["DCF value per share", 24.6], ["Or: a lower entry price (weighted value less a margin of safety)", 21.39]]   # made-up
     out = {o["key"]: o["value"] for o in M.analyse({"sheets": [{"name": "Thesis", "rows": rows}]}, "ACME_thesis.xlsx")["outputs"]}
     assert "price_target" not in out
@@ -285,7 +285,7 @@ def test_front_matter_lines_preserved():
 
 
 def test_model_outputs_take_the_base_case_column_and_skip_grid_corners():
-    from rtshf.extract import finmodels as M
+    from quant_terminal.extract import finmodels as M
     rows = [["ACME valuation summary"], [None], ["Case", "Bear", "Base", "Bull"],      # made-up numbers
             ["DCF value per share", 9.10, 24.60, 38.20], ["Probability", 0.25, 0.5, 0.25],
             ["Price target", 27.30], ["Share price", 20.15], ["Upside", -0.548, 0.221, 0.896],
@@ -300,7 +300,7 @@ def test_model_outputs_take_the_base_case_column_and_skip_grid_corners():
 
 
 def test_case_values_come_from_the_value_column_not_probabilities_dials_or_revenue():
-    from rtshf.extract import finmodels as M
+    from quant_terminal.extract import finmodels as M
 
     def read(*sheets):
         info = M.analyse({"sheets": [{"name": n, "rows": r} for n, r in sheets]}, "ACME_Model.xlsx")

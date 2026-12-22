@@ -55,17 +55,17 @@ class Settings:
 
     @property
     def owner(self) -> str:
-        return os.environ.get("RTS_GITHUB_OWNER") or self.get("github.owner", "")
+        return os.environ.get("QUANT_TERMINAL_GITHUB_OWNER") or self.get("github.owner", "")
 
     @property
     def website_url(self) -> str:
-        return (os.environ.get("RTS_WEBSITE_URL") or self.get("website.url", "")).rstrip("/")
+        return (os.environ.get("QUANT_TERMINAL_WEBSITE_URL") or self.get("website.url", "")).rstrip("/")
 
     def workspace_roots(self) -> list[Path]:
         """Resolve workspace roots relative to the folder holding this repository; drop duplicates."""
         base = REPO.parent
         roots = []
-        env = os.environ.get("RTS_WORKSPACE_ROOTS")
+        env = os.environ.get("QUANT_TERMINAL_WORKSPACE_ROOTS")
         items = env.split(os.pathsep) if env else self.get("workspace.roots", [".", ".."])
         for item in items:
             p = Path(item)
@@ -76,18 +76,18 @@ class Settings:
 
 
 def load(mode: str | None = None, data_dir: str | Path | None = None) -> Settings:
-    mode = (mode or os.environ.get("RTS_MODE") or "private").lower()
+    mode = (mode or os.environ.get("QUANT_TERMINAL_MODE") or "private").lower()
     if mode not in ("private", "public"):
         raise ValueError("mode must be 'private' or 'public'")
     raw = _merge(_load_yaml(CONFIG_DIR / "terminal.yaml"), _load_yaml(CONFIG_DIR / "local.yaml") if mode == "private" else {})
-    base = Path(data_dir or os.environ.get("RTS_DATA_DIR") or (REPO / "data"))
+    base = Path(data_dir or os.environ.get("QUANT_TERMINAL_DATA_DIR") or (REPO / "data"))
     ddir = base / mode
     ddir.mkdir(parents=True, exist_ok=True)
     cache = base / "cache"
     cache.mkdir(parents=True, exist_ok=True)
     overrides = _merge(_load_yaml(CONFIG_DIR / "overrides.yaml"),
                        _load_yaml(CONFIG_DIR / "local.yaml").get("overrides", {}) if mode == "private" else {})
-    return Settings(mode=mode, raw=raw, data_dir=ddir, db_path=ddir / "rtshf.db", cache_dir=cache,
+    return Settings(mode=mode, raw=raw, data_dir=ddir, db_path=ddir / "quant_terminal.db", cache_dir=cache,
                     taxonomy=_load_yaml(CONFIG_DIR / "taxonomy.yaml"),
                     securities=_load_yaml(CONFIG_DIR / "securities.yaml"),
                     overrides=overrides)

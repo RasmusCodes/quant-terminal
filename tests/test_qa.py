@@ -2,14 +2,14 @@
 searches within a project the question names."""
 import json
 
-from rtshf import config
-from rtshf.db import DB
-from rtshf.qa import Answerer
-from rtshf.search import Searcher
+from quant_terminal import config
+from quant_terminal.db import DB
+from quant_terminal.qa import Answerer
+from quant_terminal.search import Searcher
 
 
 def _settings(tmp_path, monkeypatch):
-    monkeypatch.setenv("RTS_WORKSPACE_ROOTS", str(tmp_path / "ws"))
+    monkeypatch.setenv("QUANT_TERMINAL_WORKSPACE_ROOTS", str(tmp_path / "ws"))
     return config.load("private", tmp_path / "data")
 
 

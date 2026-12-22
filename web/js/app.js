@@ -1,4 +1,4 @@
-// RTS Quant Terminal - single-page app (no build step). Views render from the API or the static public bundle.
+// Quant Terminal - single-page app (no build step). Views render from the API or the static public bundle.
 import { get, post, search, STATIC, invalidate } from "./api.js";
 import { esc, $, $$, fmt, date, ago, claimBadge, stanceBadge, link, srcLine, md, table, panel, kpi } from "./ui.js";
 import { line, bars, heat, spark } from "./charts.js";
@@ -36,7 +36,7 @@ $("#theme-btn").addEventListener("click", () => {
   const cur = document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
   const next = cur === "dark" ? "light" : "dark";
   document.documentElement.dataset.theme = next;
-  try { localStorage.setItem("rts-theme", next); } catch (e) { /* storage unavailable */ }
+  try { localStorage.setItem("qt-theme", next); } catch (e) { /* storage unavailable */ }
   route();
 });
 $("#alerts-btn").addEventListener("click", () => openAlerts());

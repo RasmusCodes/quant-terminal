@@ -1,7 +1,7 @@
-from rtshf.db import DB
-from rtshf.ingest import refresh_superseded
-from rtshf.sync import refresh_thesis_status
-from rtshf.util import in_superseded_folder, superseded_by_version
+from quant_terminal.db import DB
+from quant_terminal.ingest import refresh_superseded
+from quant_terminal.sync import refresh_thesis_status
+from quant_terminal.util import in_superseded_folder, superseded_by_version
 
 
 def test_explicit_newer_versions_replace_older_ones():

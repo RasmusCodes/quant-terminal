@@ -1,6 +1,6 @@
-from rtshf import classify as C
-from rtshf.db import DB
-from rtshf.util import loads
+from quant_terminal import classify as C
+from quant_terminal.db import DB
+from quant_terminal.util import loads
 
 
 def test_model_artifact_rules():

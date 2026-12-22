@@ -2,7 +2,7 @@
 
 ## Shape
 
-One Python package (`rtshf`), one SQLite file per mode, one static web UI. No servers to keep alive apart from the
+One Python package (`quant_terminal`), one SQLite file per mode, one static web UI. No servers to keep alive apart from the
 optional local API, no message queues, no containers.
 
 ```
@@ -63,7 +63,7 @@ Out-of-sample is *explicit* only when the result's own row, heading or sentence 
 ## Discovery rules (generic, no project names)
 
 - Pruned everywhere: VCS/virtualenv/build folders, `raw`, `cache`, `scratch`, `logs`, `private`, `secrets`, vendored
-  sub-projects (a nested folder with its own LICENSE and README), and any folder containing `.rtsignore`.
+  sub-projects (a nested folder with its own LICENSE and README), and any folder containing `.terminalignore`.
 - Markdown is read anywhere. Text, HTML and PDF files are read only from the project root or output folders
   (`reports`, `out`, `paper`, `memo`, `deck`, ...) and never from research-input folders (`notes`, `research`, `work`,
   `docs`, `sources`, ...), because those hold downloaded third-party material.

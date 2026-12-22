@@ -303,7 +303,7 @@ def discover_local(ctx: Ctx) -> list[dict]:
     seen, out = set(), []
     for root in roots:
         for d in sorted(p for p in root.iterdir() if p.is_dir()):
-            if d.name.startswith(".") or _excluded(d.name, exclude) or d.resolve() in roots or (d / ".rtsignore").exists():
+            if d.name.startswith(".") or _excluded(d.name, exclude) or d.resolve() in roots or (d / ".terminalignore").exists():
                 continue
             if _empty_leftover(d):
                 continue
@@ -381,7 +381,7 @@ def check_calls_readable(ctx: Ctx, key: str, live: list) -> list[str]:
     if lost:
         ctx.error(key, "parse", f"{len(lost)} published research page(s) still show a call that the terminal can no longer "
                   f"read: {', '.join(lost[:6])}{'…' if len(lost) > 6 else ''}. The page design has probably changed; "
-                  "rtshf/connectors/website.py needs to learn it.")
+                  "quant_terminal/connectors/website.py needs to learn it.")
     return lost
 
 

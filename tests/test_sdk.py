@@ -2,25 +2,25 @@
 import sys
 from pathlib import Path
 
-from rtshf import config, sync
-from rtshf.db import DB
+from quant_terminal import config, sync
+from quant_terminal.db import DB
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk"))
-import rts_sdk  # noqa: E402
+import terminal_sdk  # noqa: E402
 
 
 def test_sdk_roundtrip(tmp_path, monkeypatch):
     proj = tmp_path / "ws" / "momentum-book"
     proj.mkdir(parents=True)
     (proj / "README.md").write_text("# Momentum book\n\nA small research project.\n", encoding="utf-8")
-    rts_sdk.write_manifest(proj, name="Momentum book", category="quant_trading", summary="12-1 momentum with a vol target.",
+    terminal_sdk.write_manifest(proj, name="Momentum book", category="quant_trading", summary="12-1 momentum with a vol target.",
                            companies=["NVDA"])
-    rts_sdk.publish_signals([{"ticker": "NVDA", "signal": 1, "expected_return": 0.04, "confidence": 0.6},
+    terminal_sdk.publish_signals([{"ticker": "NVDA", "signal": 1, "expected_return": 0.04, "confidence": 0.6},
                              {"ticker": "AMD", "signal": -1, "expected_return": -0.02, "confidence": 0.5}],
-                            path=proj / "rts_signals.csv", horizon="20d", strategy="mom")
-    rts_sdk.log_experiment("12-1 momentum", {"sharpe": 0.8, "t_stat": 2.4}, path=proj / "results" / "rts_experiments.json",
+                            path=proj / "terminal_signals.csv", horizon="20d", strategy="mom")
+    terminal_sdk.log_experiment("12-1 momentum", {"sharpe": 0.8, "t_stat": 2.4}, path=proj / "results" / "terminal_experiments.json",
                            oos=True, costs="stated", result_kind="historical_backtest", period="2011-2024")
-    monkeypatch.setenv("RTS_WORKSPACE_ROOTS", str(tmp_path / "ws"))
+    monkeypatch.setenv("QUANT_TERMINAL_WORKSPACE_ROOTS", str(tmp_path / "ws"))
     s = config.load("private", tmp_path / "data")
     r = sync.run(s, trigger="test", only={"local"})
     assert r["status"] in ("ok", "partial"), r
@@ -34,7 +34,7 @@ def test_sdk_roundtrip(tmp_path, monkeypatch):
 
 
 def test_sdk_only_manifest_replaces_inferred_experiments(tmp_path, monkeypatch):
-    """rts.yaml experiments: sdk_only -> the SDK log is the experiment list; results inferred from prose are kept but not
+    """quant-terminal.yaml experiments: sdk_only -> the SDK log is the experiment list; results inferred from prose are kept but not
     shown, stay hidden across unchanged syncs, and come back when the flag goes."""
     proj = tmp_path / "ws" / "mixed-study"
     (proj / "docs").mkdir(parents=True)
@@ -42,9 +42,9 @@ def test_sdk_only_manifest_replaces_inferred_experiments(tmp_path, monkeypatch):
     (proj / "docs" / "REPORT.md").write_text(
         "# Report\n\n## Results\n\nOn synthetic networks the signal had a Sharpe ratio of 1.4 (t = 3.2, p = 0.001).\n\n"
         "The network measure predicts deposit outflows with t = -0.19 (p = 0.85).\n", encoding="utf-8")
-    rts_sdk.log_experiment("A1 network measure vs deposit outflows", {"t_stat": -0.19, "p_value": 1.0},
-                           path=proj / "results" / "rts_experiments.json", oos=False, result_kind="statistical_study")
-    monkeypatch.setenv("RTS_WORKSPACE_ROOTS", str(tmp_path / "ws"))
+    terminal_sdk.log_experiment("A1 network measure vs deposit outflows", {"t_stat": -0.19, "p_value": 1.0},
+                           path=proj / "results" / "terminal_experiments.json", oos=False, result_kind="statistical_study")
+    monkeypatch.setenv("QUANT_TERMINAL_WORKSPACE_ROOTS", str(tmp_path / "ws"))
     s = config.load("private", tmp_path / "data")
 
     def sync_and_count():
@@ -57,16 +57,16 @@ def test_sdk_only_manifest_replaces_inferred_experiments(tmp_path, monkeypatch):
         return ({(x["source_kind"] == "sdk", x["status"]) for x in rows}, caps["experiments"],
                 sum(1 for x in rows if x["source_kind"] != "sdk"))
 
-    rts_sdk.write_manifest(proj, name="Mixed study", category="research_tools")
+    terminal_sdk.write_manifest(proj, name="Mixed study", category="research_tools")
     kinds, n_shown, n_inferred = sync_and_count()
     assert n_inferred >= 1 and kinds == {(True, "active"), (False, "active")}      # without the flag: both shown
 
-    rts_sdk.write_manifest(proj, name="Mixed study", category="research_tools", experiments="sdk_only")
+    terminal_sdk.write_manifest(proj, name="Mixed study", category="research_tools", experiments="sdk_only")
     kinds, n_shown, _ = sync_and_count()
     assert kinds == {(True, "active"), (False, "replaced")} and n_shown == 1
     kinds, n_shown, _ = sync_and_count()                                            # nothing changed: still replaced
     assert kinds == {(True, "active"), (False, "replaced")} and n_shown == 1
 
-    rts_sdk.write_manifest(proj, name="Mixed study", category="research_tools")    # flag removed: inferred ones return
+    terminal_sdk.write_manifest(proj, name="Mixed study", category="research_tools")    # flag removed: inferred ones return
     kinds, n_shown, _ = sync_and_count()
     assert kinds == {(True, "active"), (False, "active")} and n_shown == 1 + n_inferred

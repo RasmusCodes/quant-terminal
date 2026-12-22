@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["rtshf/**", "web/**", "config/**", "requirements.txt", ".github/workflows/public-terminal.yml"]
+    paths: ["quant_terminal/**", "web/**", "config/**", "requirements.txt", ".github/workflows/public-terminal.yml"]
 
 permissions:
   contents: read
@@ -36,16 +36,16 @@ jobs:
         uses: actions/cache@v6
         with:
           path: data
-          key: rts-public-${{ github.run_id }}
-          restore-keys: rts-public-
+          key: quant-terminal-public-${{ github.run_id }}
+          restore-keys: quant-terminal-public-
       - name: Sync public sources
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python -m rtshf --mode public sync --trigger github-actions
+        run: python -m quant_terminal --mode public sync --trigger github-actions
       - name: Tests
         run: python -m pytest -q tests -p no:cacheprovider
       - name: Export (privacy-scanned)
-        run: python -m rtshf --mode public export --out site
+        run: python -m quant_terminal --mode public export --out site
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site

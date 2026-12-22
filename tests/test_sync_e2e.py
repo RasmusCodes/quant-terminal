@@ -2,10 +2,10 @@
 automatically on the next sync, with assistant alerts and cited answers."""
 import time
 
-from rtshf import config, sync
-from rtshf.db import DB
-from rtshf.qa import answer
-from rtshf.views import Views
+from quant_terminal import config, sync
+from quant_terminal.db import DB
+from quant_terminal.qa import answer
+from quant_terminal.views import Views
 
 
 def _w(p, text):
@@ -23,7 +23,7 @@ def test_discovery_and_incremental(tmp_path, monkeypatch):
     _w(ws / "nflx-notes" / "README.md", "# Netflix (NASDAQ: NFLX) research\n\n**Call:** BUY, 12-month price target $71 (+17.6% vs $60.75).\n\n"
                                          "## Thesis\n\n- Only ~34% of broadband homes outside the US pay for Netflix, so price increases have room.\n\n"
                                          "## Risks\n\n- Competition for viewing time could slow growth and weaken pricing power.\n")
-    monkeypatch.setenv("RTS_WORKSPACE_ROOTS", str(ws))
+    monkeypatch.setenv("QUANT_TERMINAL_WORKSPACE_ROOTS", str(ws))
     s = config.load("private", tmp_path / "data")
     r1 = sync.run(s, trigger="test", only={"local"})
     assert r1["status"] in ("ok", "partial"), r1
@@ -82,7 +82,7 @@ def test_reports_drafted_by_a_language_model_are_searchable_but_not_research(tmp
     _w(ws / "recall-study" / "reports" / "pilot_report.md", "# Pilot report\n\nA study of how widget prices settle in the hour after "
                                                             "a supplier announces a recall, on a pilot sample of 40 recalls.\n")
     _w(ws / "recall-study" / "src" / "study.py", "import pandas\n")
-    monkeypatch.setenv("RTS_WORKSPACE_ROOTS", str(ws))
+    monkeypatch.setenv("QUANT_TERMINAL_WORKSPACE_ROOTS", str(ws))
     s = config.load("private", tmp_path / "data")
     db = DB(s.db_path)
     eid = db.insert("entities", {"kind": "company", "key": "company:ACME", "name": "Acme Widgets Inc", "symbol": "ACME", "meta": "{}"})
@@ -112,8 +112,8 @@ def test_a_website_only_run_reads_the_site_from_its_local_source(tmp_path, monke
     _w(ws / "site" / "site.yaml", "url: https://example.org\n")
     _w(ws / "site" / "content" / "research" / "widget-memo.md",
        "---\ntitle: Widget memo\nticker: WIDG\n---\n\nWidget demand is rising across every region.\n")
-    monkeypatch.setenv("RTS_WORKSPACE_ROOTS", str(ws))
-    monkeypatch.setenv("RTS_WEBSITE_URL", "https://example.org")
+    monkeypatch.setenv("QUANT_TERMINAL_WORKSPACE_ROOTS", str(ws))
+    monkeypatch.setenv("QUANT_TERMINAL_WEBSITE_URL", "https://example.org")
     monkeypatch.setattr(sync, "wait_for_network", lambda hosts, max_wait=90.0, step=10.0: 0.0)
     monkeypatch.setattr(sync.WEB, "crawl", lambda base, http, previous_hashes=None: ([], []))
     s = config.load("private", tmp_path / "data")

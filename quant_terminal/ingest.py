@@ -179,7 +179,7 @@ def purge_document_content(db: DB, doc_id: int) -> None:
     db.execute("DELETE FROM chunks WHERE document_id=?", (doc_id,))
     db.execute("DELETE FROM mentions WHERE document_id=?", (doc_id,))
     db.execute("UPDATE findings SET status='stale' WHERE document_id=? AND status='active'", (doc_id,))
-    # 'replaced' (rts.yaml experiments: sdk_only) re-enters the cycle too, so a result that is no longer extracted goes
+    # 'replaced' (quant-terminal.yaml experiments: sdk_only) re-enters the cycle too, so a result that is no longer extracted goes
     db.execute("UPDATE experiments SET status='stale' WHERE document_id=? AND status IN ('active','superseded','replaced')",
                (doc_id,))
 
@@ -498,7 +498,7 @@ def _ingest_result(ctx: Ctx, source, project_id, root: Path, e: FileEntry, h: st
         else:
             row["first_seen"] = now_iso()
             doc_id = db.insert("documents", row)
-        sdk_file = e.rel.rsplit("/", 1)[-1].lower() == "rts_experiments.json"
+        sdk_file = e.rel.rsplit("/", 1)[-1].lower() == "terminal_experiments.json"
         for ex in exps:
             # context from the project's README/report language is attached later (project pass); SDK files state it
             explicit = (ex.extra or {}).get("explicit") or {}

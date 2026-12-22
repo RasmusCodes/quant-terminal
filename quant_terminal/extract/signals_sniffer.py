@@ -58,7 +58,7 @@ def sniff_csv(rel: str, raw: str) -> dict | None:
             "rows": len(body), "confidence": round(min(confidence, 0.95), 2)}
 
 
-BOOK_FILE = re.compile(r"(book|position|portfolio|signal|weights|orders|trades|rts_signals)", re.I)
+BOOK_FILE = re.compile(r"(book|position|portfolio|signal|weights|orders|trades|terminal_signals)", re.I)
 
 
 def auto_activate(mapping: dict, rel: str) -> bool:

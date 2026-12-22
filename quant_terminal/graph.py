@@ -21,7 +21,7 @@ def _rel(db: DB, src_kind, src_id, pred, dst_kind, dst_id, weight, basis, eviden
 
 
 def rebuild(db: DB) -> None:
-    db.execute("DELETE FROM relations WHERE basis IN ('extracted','inferred','declared')")   # 'manual' (rts.yaml) is kept
+    db.execute("DELETE FROM relations WHERE basis IN ('extracted','inferred','declared')")   # 'manual' (quant-terminal.yaml) is kept
     # project -> company / theme / data source (extracted from mentions)
     for r in db.all("""SELECT pe.project_id, pe.entity_id, pe.mentions, pe.documents, pe.salience, e.kind
                        FROM project_entities pe JOIN entities e ON e.id=pe.entity_id"""):

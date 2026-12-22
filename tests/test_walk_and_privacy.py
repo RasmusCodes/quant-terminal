@@ -1,7 +1,7 @@
 from pathlib import Path
 
-from rtshf.connectors import files as FW
-from rtshf.export import scan
+from quant_terminal.connectors import files as FW
+from quant_terminal.export import scan
 
 
 def _touch(p: Path, text: str = "x"):
@@ -26,7 +26,7 @@ def test_walk_rules(tmp_path):
     _touch(root / "engine" / "vendor_lib" / "README.md", "vendored")
     _touch(root / "src" / "model.py", "import pandas")
     _touch(root / "private" / "ledger.md", "amounts")
-    _touch(root / "skipme" / ".rtsignore", "")
+    _touch(root / "skipme" / ".terminalignore", "")
     _touch(root / "skipme" / "notes.md", "nope")
     _touch(root / "staged" / "new-brief" / "overlay" / "content" / "research" / "memo.md", "a copy being prepared")
     entries, stats = FW.walk(root)
@@ -42,7 +42,7 @@ def test_walk_rules(tmp_path):
 def test_workspace_leftovers_are_not_projects(tmp_path):
     import os
     import time
-    from rtshf.sync import _empty_leftover, _excluded
+    from quant_terminal.sync import _empty_leftover, _excluded
     assert _excluded("claude-cleanup-20261125-234735", ["claude-cleanup-*"]) and _excluded("Scratch", ["scratch"])
     assert not _excluded("acme-thesis", ["claude-cleanup-*", "scratch"])
     old = time.time() - 30 * 86400

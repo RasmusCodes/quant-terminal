@@ -2,7 +2,7 @@
 
 Rules are generic (no project names): heavy/third-party/secret folders are pruned, documents are taken from
 anywhere else, structured results only from result-like places, and code is sampled for technology and
-research-practice signals. A folder can opt out with an empty `.rtsignore` file.
+research-practice signals. A folder can opt out with an empty `.terminalignore` file.
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ MODEL_EXT = {".xlsx", ".xlsm"}
 RESULT_EXT = {".json", ".csv", ".yaml", ".yml", ".tsv"}
 CODE_EXT = {".py", ".rs", ".ts", ".tsx", ".js", ".mjs", ".r", ".jl", ".sql", ".cpp", ".go"}
 ARTIFACT_EXT = {".pt", ".pth", ".pkl", ".joblib", ".onnx", ".npz", ".h5", ".cbm", ".lgb"}
-MANIFESTS = {"rts.yaml", "rts.yml", "pyproject.toml", "requirements.txt", "requirements-lock.txt", "cargo.toml",
+MANIFESTS = {"quant-terminal.yaml", "quant-terminal.yml", "pyproject.toml", "requirements.txt", "requirements-lock.txt", "cargo.toml",
              "package.json", "setup.py", "environment.yml"}
 REPORT_DIRS = {"reports", "report", "out", "output", "outputs", "paper", "papers", "docs", "doc", "memo", "memos",
                "deck", "notes", "research", "analysis", "results", "writeup", "summary", "model"}
@@ -78,7 +78,7 @@ def walk(root: Path, max_files: int = 4000, max_code: int = 400) -> tuple[list[F
             items = sorted(os.scandir(d), key=lambda e: e.name.lower())
         except OSError:
             continue
-        if any(e.name == ".rtsignore" for e in items):
+        if any(e.name == ".terminalignore" for e in items):
             stats["pruned_dirs"] += 1
             continue
         names_here = {e.name.lower() for e in items}

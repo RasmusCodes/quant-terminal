@@ -10,7 +10,7 @@ import subprocess
 from .db import DB
 from .util import loads
 
-TASK_NAME = "rts-quant-terminal sync"
+TASK_NAME = "quant-terminal sync"
 
 
 def _age_hours(ts: str | None) -> float | None:

@@ -8,5 +8,5 @@ $log = Join-Path $logDir "sync.log"
 Set-Location $repo
 Add-Content -Path $log -Encoding UTF8 -Value "=== $(Get-Date -Format s) scheduled sync ==="
 # cmd's redirection writes Python's UTF-8 bytes as they are (PowerShell 5.1 redirection would re-encode to UTF-16)
-cmd /c "`"$py`" -u -X utf8 -W ignore -m rtshf sync --trigger scheduled >> `"$log`" 2>&1"
+cmd /c "`"$py`" -u -X utf8 -W ignore -m quant_terminal sync --trigger scheduled >> `"$log`" 2>&1"
 Add-Content -Path $log -Encoding UTF8 -Value "=== exit $LASTEXITCODE ==="

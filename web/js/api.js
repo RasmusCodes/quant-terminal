@@ -1,5 +1,5 @@
-// Data layer: the live API (private terminal) or static JSON files (public build, window.RTS_STATIC = true).
-export const STATIC = window.RTS_STATIC === true;
+// Data layer: the live API (private terminal) or static JSON files (public build, window.QT_STATIC = true).
+export const STATIC = window.QT_STATIC === true;
 const cache = new Map();
 
 function staticPath(path) {

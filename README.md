@@ -1,4 +1,4 @@
-# RTS Quant Terminal
+# Quant Terminal
 
 One research and portfolio terminal over everything I build: every GitHub repository, every local project folder and
 every page of [rasmuscodes.github.io](https://rasmuscodes.github.io), found and re-indexed automatically.
@@ -26,13 +26,13 @@ projects and the portfolio.
 ```powershell
 python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
-.venv\Scripts\python -m rtshf sync          # discover + index (first run takes a few minutes)
-.venv\Scripts\python -m rtshf serve         # http://127.0.0.1:8811  (or double-click Terminal.cmd)
+.venv\Scripts\python -m quant_terminal sync          # discover + index (first run takes a few minutes)
+.venv\Scripts\python -m quant_terminal serve         # http://127.0.0.1:8811  (or double-click Terminal.cmd)
 powershell -ExecutionPolicy Bypass -File scripts\install_task.ps1   # scheduled sync every 2 hours + at logon
 ```
 
-Other commands: `rtshf status`, `rtshf search <words>`, `rtshf ask "<question>"`, `rtshf health`,
-`rtshf import-portfolio <csv> --portfolio <name>`, `rtshf --mode public export --out site`.
+Other commands: `quant_terminal status`, `quant_terminal search <words>`, `quant_terminal ask "<question>"`, `quant_terminal health`,
+`quant_terminal import-portfolio <csv> --portfolio <name>`, `quant_terminal --mode public export --out site`.
 
 ## Privacy model
 
@@ -46,7 +46,7 @@ Other commands: `rtshf status`, `rtshf search <words>`, `rtshf ask "<question>"`
 
 ## Optional integration SDK
 
-Discovery never needs it. To have a project's outputs read exactly as intended, copy `sdk/rts_sdk.py` into it:
+Discovery never needs it. To have a project's outputs read exactly as intended, copy `sdk/terminal_sdk.py` into it:
 `write_manifest(...)`, `publish_signals(...)`, `log_experiment(...)`. See [docs/SDK.md](docs/SDK.md).
 
 ## Docs

@@ -2,10 +2,10 @@ import re
 
 from bs4 import BeautifulSoup
 
-from rtshf.connectors.website import parse_live_page, parse_sheet_call, unreadable_calls
-from rtshf.db import DB
-from rtshf.ingest import Ctx
-from rtshf.sync import check_calls_readable
+from quant_terminal.connectors.website import parse_live_page, parse_sheet_call, unreadable_calls
+from quant_terminal.db import DB
+from quant_terminal.ingest import Ctx
+from quant_terminal.sync import check_calls_readable
 
 SHEET = """<html><body><article><header><h1 class="post__title">Wynn</h1></header>
 <section class="sheet sheet--neutral"><div class="sheet__head"><div class="sheet__id"><span class="sheet__ticker">WYNN</span>
