@@ -140,6 +140,47 @@ def test_forecast_skill_is_no_return_after_costs(tmp_path, monkeypatch):
     assert "Revenue forecast" in a.h_predictive("Which results are most predictive?", NONE)["answer"]
 
 
+def test_an_out_of_sample_pass_is_one_its_write_up_supports(tmp_path, monkeypatch):
+    from quant_terminal import sync
+    proj = tmp_path / "ws" / "spread-lab"                                                  # a made-up project
+    (proj / "reports").mkdir(parents=True)
+    (proj / "README.md").write_text("# Spread lab\n\nRelative-value research on widget and gadget spreads.\n", encoding="utf-8")
+    (proj / "quant-terminal.yaml").write_text("name: Spread lab\ncategory: quant_trading\n", encoding="utf-8")
+    (proj / "reports" / "spreads.md").write_text(
+        "# Widget spreads\n\n## Walk-forward results\n\n"
+        "| Pair | Sharpe | t |\n|---|---:|---:|\n| widget spread | 0.61 | 3.40 |\n| gadget spread | 0.29 | 2.20 |\n\n"
+        "Across 12 tests the Holm-adjusted bar is t = 2.87, and only the widget spread clears it. "
+        "All figures are net of costs.\n", encoding="utf-8")
+    (proj / "reports" / "timing.md").write_text(        # speaks of costs both ways: each result's own words settle its own
+        "# Timing rules\n\n## Results\n\n"
+        "Trading only when the widget forecast tops its walk-forward estimate earned +0.5% a month (Sharpe 1.1, t 4.6). "
+        "The rule was fixed in advance; still, this is an in-sample result until a later period confirms it. "
+        "The gadget version earned +0.2% a month out of sample (Sharpe 0.4, t 2.3).\n\n"
+        "Net of costs, the carry book earns 1.2% a year out of sample (Sharpe 0.7, t 2.9).\n\n"
+        "Before costs, the basket book earns 0.9% a year out of sample (Sharpe 0.5, t 2.7).\n\n"
+        "Out of sample, the widget ranking has an IC of 0.05 (t 2.5).\n", encoding="utf-8")
+    s = _settings(tmp_path, monkeypatch)
+    assert sync.run(s, trigger="test", only={"local"})["status"] in ("ok", "partial")
+    db = DB(s.db_path)
+    res = Answerer(db, s).h_oos_alpha("Which strategies work out of sample?", NONE)
+    passing = res["answer"].split("**Passing**")[1].split("**Borderline")[0]
+    near = res["answer"].split("**Borderline / incomplete**")[1].splitlines()
+
+    def line(words):
+        return next(ln for ln in near if words in ln)
+    assert "widget spread" in passing and "carry book" in passing and passing.count("\n- ") == 2
+    assert "short of its write-up's bar (t 2.87)" in line("gadget spread")
+    assert "costs mixed" in line("The gadget version")                        # no word of its own on costs
+    assert "costs excluded" in line("Before costs")
+    assert "IC only, no return stated" in line("widget ranking")
+    assert "Trading only when" not in res["answer"]
+    assert any(n.endswith(": 1 result that its own write-up calls in-sample.") for n in res["notes"])
+    timing = db.one("SELECT oos, flags FROM experiments WHERE name LIKE 'Trading only when%'")
+    assert timing["oos"] == 0 and {f["flag"]: f["status"] for f in json.loads(timing["flags"])}["in_sample_only"] == "detected"
+    row = db.one("SELECT reproducibility, flags FROM experiments WHERE name LIKE '%gadget spread%'")
+    assert json.loads(row["reproducibility"])["bar"] == 2.87 and "below_author_bar" in row["flags"]
+
+
 def test_a_result_whose_report_states_costs_is_not_flagged_for_its_bare_table(tmp_path, monkeypatch):
     s = _settings(tmp_path, monkeypatch)
     db = DB(s.db_path)

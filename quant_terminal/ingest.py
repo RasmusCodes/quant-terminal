@@ -318,6 +318,7 @@ def extract_from_text_doc(ctx: Ctx, *, doc_id: int, project_id: int | None, sour
         exps += X.from_text(chunks, rel)
     if exps:
         ctxd = X.doc_context(parsed.text or "")
+        ctxd["bars"] = X.stated_bars(chunks)           # the significance bars the write-up sets itself, by section
         for e in exps:
             store_experiment(ctx, e, project_id, doc_id, doc_key, ctxd, parsed.date)
     finalize_document(db, doc_id)
@@ -339,19 +340,34 @@ def store_experiment(ctx: Ctx, e: X.Experiment, project_id, doc_id, doc_key: str
     has_return = any(k in e.metrics for k in ("sharpe", "alpha", "cagr", "ann_return", "total_return", "pnl", "sortino"))
     if has_return and not ctxd.get("costs"):
         flags.append({"flag": "costs_not_stated", "status": "possible", "detail": "Return metrics with no transaction costs mentioned."})
-    # out-of-sample is claimed for THIS result only when its own row/heading/sentence says so (or an SDK file states it)
+    # out-of-sample is claimed for THIS result only when its own row/heading/sentence says so (or an SDK file states it),
+    # and never when its write-up calls it in-sample ('a walk-forward filter ...; still, this is an in-sample result')
     own_text = f"{e.name} {(e.extra or {}).get('statement', '')} {(e.variant_of or '')}"
-    explicit_oos = bool(((e.extra or {}).get("explicit") or {}).get("oos")) or bool(X.OOS.search(own_text) and not X.IN_SAMPLE_ONLY.search(own_text))
-    oos_scope = "explicit" if explicit_oos else ("document" if ctxd.get("oos") else None)
-    if has_return and not oos_scope:
+    in_sample = X.said_in_sample(e)
+    explicit_oos = not in_sample and (bool(((e.extra or {}).get("explicit") or {}).get("oos"))
+                                      or bool(X.OOS.search(own_text) and not X.IN_SAMPLE_ONLY.search(own_text)))
+    oos_scope = "explicit" if explicit_oos else ("document" if ctxd.get("oos") and not in_sample else None)
+    if in_sample:
+        flags.append({"flag": "in_sample_only", "status": "detected", "detail": f"Its write-up calls it in-sample: {in_sample}"})
+    elif has_return and not oos_scope:
         flags.append({"flag": "in_sample_only", "status": "possible", "detail": "No out-of-sample/walk-forward/holdout language found."})
+    # the significance bar its write-up sets itself ('the Holm-adjusted bar is t = 2.87; only X clears it'): kept with the
+    # result (the questions compare it with the t of all its copies) and flagged when this copy's own t falls short
+    bar = X.bar_for((e.extra or {}).get("section"), ctxd.get("bars") or [])
+    t = e.metrics.get("t_stat")
+    if bar and isinstance(t, (int, float)) and abs(t) < bar["value"]:
+        flags.append({"flag": "below_author_bar", "status": "detected", "bar": bar["value"],
+                      "detail": f"Below the bar its write-up sets (t {bar['value']:g}): {bar['sentence'][:240]}"})
+    repro = {"preregistered": ctxd.get("preregistered"), "oos_scope": oos_scope}
+    if bar:
+        repro["bar"] = bar["value"]
     sig = {k: e.metrics[k] for k in ("t_stat", "p_value") if k in e.metrics}
     row = {"fingerprint": fp, "project_id": project_id, "document_id": doc_id, "name": e.name[:300], "hypothesis": e.hypothesis,
            "statement": (e.extra or {}).get("statement") or None,
            "result_kind": kind, "datasets": None, "periods": dumps(ctxd.get("periods") or []),
            "oos": int(explicit_oos), "costs": ctxd.get("costs"), "significance": dumps(sig), "verdict": e.verdict,
            "metrics": dumps(e.metrics), "limitations": ctxd.get("limitations"),
-           "reproducibility": dumps({"preregistered": ctxd.get("preregistered"), "oos_scope": oos_scope}), "flags": dumps(flags),
+           "reproducibility": dumps(repro), "flags": dumps(flags),
            "source_kind": e.source_kind, "location": e.location, "line": e.line, "run_date": run_date,
            "last_seen": now_iso(), "status": "active"}
     existing = db.one("SELECT id, metrics, last_seen FROM experiments WHERE fingerprint=?", (fp,))

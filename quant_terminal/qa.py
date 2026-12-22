@@ -60,6 +60,15 @@ PLACEBO = re.compile(r"\bplacebo\b", re.I)          # a control row: significant
 # negative coefficient on returns, 'predicts lower returns (t -3.1)', is a forecast and stays)
 PNL_WORDS = re.compile(r"\b(?:nets?|earns?|earned|profits?|p&l|pnl|per trade|cents per|alpha)\b", re.I)
 RETURN_KEYS = ("alpha", "ann_return", "cagr", "total_return", "pnl", "sharpe")
+# a result's own words on costs, which settle them where its document speaks of both: 'net +1.2% a year', 'after costs',
+# 't = 3.1 net' put the figure after costs; 'gross', 'before costs' do not ('2x gross exposure' is leverage)
+NET_WORDS = re.compile(r"\bnet of\b|\bafter (?:\w+ )?(?:costs?|fees|commissions|spreads?)\b|"
+                       r"\bnet (?:[+−–-]?[$\d]|returns?\b|sharpe\b|alpha\b|p&l\b|pnl\b|performance\b)|\d\s*(?:%|bps?)?\s*net\b|\(net\)",
+                       re.I)
+GROSS_WORDS = re.compile(r"\bgross\b(?! (?:exposure|leverage|notional|book|positions?)\b)|"
+                         r"\bbefore (?:\w+ )?(?:costs?|fees|commissions)\b|\bpre-?costs?\b|\bwithout (?:\w+ )?costs\b|\bignoring costs\b",
+                         re.I)
+OOS_RETURN_KEYS = ("alpha", "sharpe", "ann_return", "cagr", "ir")     # what a strategy earns (an IC only ranks a forecast)
 # statistics that identify a result: two rows stating the same one (and agreeing on the rest) are copies of one result
 RESULT_STATS = {"alpha", "ann_return", "cagr", "total_return", "pnl", "sharpe", "t_stat", "p_value", "ic", "ir", "hit_rate", "r2",
                 "brier"}
@@ -267,6 +276,23 @@ class Answerer:
         """_outcome of a result from all its copies: an author's 'invalid' or 'did not work' in one copy holds for all."""
         found = {self._outcome(r, m) for r in copies} - {None}
         return next((w for w in ("invalid", "failed", "placebo", "few", "loss") if w in found), None)
+
+    @staticmethod
+    def _costs(copies, r) -> str | None:
+        """Costs of a result: its own words where they settle it ('net +1.2% a year', 'after costs' against 'gross', 'before
+        costs'), else what its documents state (one copy from a document that states costs is enough)."""
+        words = " ".join(f"{c['name'] or ''} {c['statement'] or ''}" for c in copies)
+        net, gross = bool(NET_WORDS.search(words)), bool(GROSS_WORDS.search(words))
+        if net != gross:
+            return "stated" if net else "excluded"
+        return "stated" if any(c["costs"] == "stated" for c in copies) else r["costs"]
+
+    @staticmethod
+    def _author_bar(copies) -> float | None:
+        """The t-statistic bar the write-up of a result sets itself ('the Holm-adjusted bar is t = 2.87'), the strictest if its
+        copies sit under several."""
+        bars = [(loads(c["reproducibility"], {}) or {}).get("bar") for c in copies]
+        return max((b for b in bars if isinstance(b, (int, float))), default=None)
 
     @staticmethod
     def _significant(m: dict) -> tuple[bool, bool]:
@@ -600,7 +626,7 @@ class Answerer:
         rows = self.db.all("""SELECT e.*, p.slug, p.name AS pname, d.url, d.path, d.title FROM experiments e
                               LEFT JOIN projects p ON p.id=e.project_id LEFT JOIN documents d ON d.id=e.document_id
                               WHERE e.status='active' AND p.relevance='investment'""")
-        passing, near, failing, untested, invalid, placebo = [], [], [], 0, 0, 0
+        passing, near, failing, untested, invalid, placebo, in_sample = [], [], [], 0, 0, 0, 0
         def is_return(r):
             # an IC from a forecast evaluation (of revenue, of margins) measures forecast skill, not a return after costs:
             # the predictive question lists those
@@ -617,21 +643,36 @@ class Answerer:
             if why == "placebo":
                 placebo += 1                # a control row, not a strategy
                 continue
-            flags = {f["flag"] for c in copies for f in (loads(c["flags"], []) or []) if f.get("status") in ("possible", "detected")}
+            fl = [f for c in copies for f in (loads(c["flags"], []) or []) if f.get("status") in ("possible", "detected")]
+            if any(f["flag"] == "in_sample_only" and f["status"] == "detected" for f in fl):
+                in_sample += 1              # its write-up calls it in-sample, whatever its heading says ('walk-forward ...')
+                continue
+            flags = {f["flag"] for f in fl} - {"below_author_bar"}     # compared below with the t of all copies
             if why == "few":
                 flags.add(f"fewer than {MIN_OBS} observations")
             sig, weak = self._significant(m)
-            costs = "stated" if any(c["costs"] == "stated" for c in copies) else r["costs"]
+            costs = self._costs(copies, r)
             if costs == "stated":
                 flags.discard("costs_not_stated")     # a generated table without words, its report states the costs
             item = (r, m, flags, costs)
             if not r["oos"]:
                 untested += 1
                 continue
+            # the bar its write-up sets ('across 12 tests the Holm-adjusted bar is t = 2.87'): a result passes only above it
+            bar, t = self._author_bar(copies), m.get("t_stat")
+            short_of_bar = bar is not None and not (isinstance(t, (int, float)) and abs(t) >= bar)
+            if short_of_bar:
+                flags.add(f"short of its write-up's bar (t {bar:g})")
+            # an information coefficient ranks a forecast; it is no return after costs (a significant IC can sit beside a
+            # negative long-short Sharpe in the same table)
+            earns = any(isinstance(m.get(k), (int, float)) for k in OOS_RETURN_KEYS)
+            if not earns:
+                flags.add("IC only, no return stated")
             positive = (m.get("alpha", 0) or 0) > 0 or (m.get("sharpe", 0) or 0) > 0 or (m.get("ic", 0) or 0) > 0 or (m.get("ann_return", 0) or 0) > 0
             if why in ("failed", "loss"):
                 failing.append(item)        # its own words or verdict say it did not work ('no edge', 'just short of the bar')
-            elif sig and positive and why is None and not ({"synthetic_data", "holdout_reuse"} & flags) and costs in ("stated", "mixed"):
+            elif (sig and positive and why is None and earns and not short_of_bar and costs == "stated"
+                  and not ({"synthetic_data", "holdout_reuse"} & flags)):
                 passing.append(item)
             elif (sig or weak) and positive:
                 near.append(item)
@@ -639,8 +680,9 @@ class Answerer:
                 failing.append(item)
         ev, lines = [], []
         lines.append(f"Out of {len(rows)} extracted experiments, {len(passing)} show positive, statistically significant "
-                     "out-of-sample results with costs stated and no red flag; "
-                     f"{len(near)} are borderline or lack a cost statement; {len(failing)} out-of-sample tests were negative or rejected; "
+                     "out-of-sample returns after stated costs that clear any bar their write-up sets, with no red flag; "
+                     f"{len(near)} are borderline (weak, short of their write-up's bar, an IC without a return, or costs not "
+                     f"stated as net); {len(failing)} out-of-sample tests were negative or rejected; "
                      f"{untested} return results have no out-of-sample language.")
 
         def fmt(r, m, flags, costs):
@@ -653,7 +695,7 @@ class Answerer:
                              url=r["url"], path=r["path"] or r["location"], line=r["line"], claim_type="model_estimate", id=r["id"])))
         if near:
             lines.append("\n**Borderline / incomplete**")
-            for r, m, fl, co in near[:8]:
+            for r, m, fl, co in sorted(near, key=lambda x: -abs(x[1].get("t_stat", 0) or 0))[:10]:
                 lines.append("- " + fmt(r, m, fl, co) + " " + self._cite(ev, _ev("experiment", fmt(r, m, fl, co), project=r["slug"], title=r["title"],
                              url=r["url"], path=r["path"] or r["location"], line=r["line"], claim_type="model_estimate", id=r["id"])))
         if failing:
@@ -661,12 +703,19 @@ class Answerer:
         res = {"answer": "\n".join(lines), "evidence": ev}
         res["notes"] = ["Experiments and their out-of-sample/cost labels are extracted automatically from reports and result files; "
                         "a 'passing' label means the text and numbers meet the rule (t >= 2, or p < 0.05 where no t-statistic is "
-                        "stated; costs stated; no red flag), not that the result is independently replicated or survives the "
-                        "project's own multiple-testing correction. One result written to several files counts once."]
+                        "stated, and at least the bar the write-up sets itself, such as a Bonferroni t; a return such as a Sharpe "
+                        "ratio or alpha, not only an IC; costs stated, or the result's own words say net of costs, where its "
+                        "document reports both; no red flag), not that the result is independently replicated. Results their "
+                        "write-up calls in-sample are not counted as out-of-sample tests. One result written to several files "
+                        "counts once."]
         if invalid:
             res["notes"].append(f"{invalid} results their author marked invalid (or produced by a bug the author named) were left out.")
         if placebo:
             res["notes"].append(f"{placebo} placebo (control) rows were left out.")
+        if in_sample:
+            res["notes"].append(f"Not counted as out-of-sample tests, whatever their heading says: {in_sample} "
+                                f"result{'s' if in_sample != 1 else ''} that {'their' if in_sample != 1 else 'its'} own write-up "
+                                "calls in-sample.")
         res["notes"] += self._superseded_note()
         return res
 

@@ -39,6 +39,20 @@ FORECAST_EVAL = re.compile(r"(forecast\w*|brier|log loss|mae\b|rmse|calibrat\w+|
 OOS = re.compile(r"(out-of-sample|out of sample|\bOOS\b|walk-forward|walk forward|hold-?out|test set|test period|post-publication|"
                  r"(?<!not )(?<!non-)(?<!non )pre-?registered|forward test|leave-one-out|unseen|after the training)", re.I)
 IN_SAMPLE_ONLY = re.compile(r"(in-sample only|in sample only|full-sample fit|no holdout)", re.I)
+# a write-up calling one result in-sample, in its sentence or the comment after it: 'though this was in-sample', 'this is
+# an in-sample result until later data confirm it', 'the rule has no out-of-sample test yet' (not 'in-sample results set
+# the window length', which is about how a parameter was chosen, nor 'data before it is in-sample', which defines a split)
+IN_SAMPLE_SAID = re.compile(r"\b(?:in-sample only|in sample only|full-sample fit|no holdout|an in-sample result|"
+                            r"(?<!before )(?<!after )(?<!until )(?<!since )(?<!from )(?<!than )(?<!of )(?<!to )(?<!in )"
+                            r"(?<!on )(?<!at )(?<!by )(?:that|this|which|it)(?:'s| is| was) (?:still |also )?in[- ]sample\b|"
+                            r"(?:the|these|its) results? (?:is|are|was|were) in[- ]sample\b|"
+                            r"has no out-of-sample test|not (?:yet )?(?:been )?tested out of sample)", re.I)
+# the significance bar a write-up sets itself: 'across 12 tests the Holm-adjusted bar is t = 2.87', 'clears the hurdle
+# (t >= 2.5, Bonferroni)', 'reached t = 2.1, against a bar of 2.6'. The word needs a t-statistic or a multiple-testing
+# word beside it: an entry threshold of 1.8 standard deviations is a trading rule.
+BAR_VALUE = re.compile(r"\b(bar|hurdle|threshold|cut-?off)\b(?:\s+(?:is|of|at|was))?\s*\(?\s*((?:t|\|t\|)\s*(?:=|≥|>=|>)\s*)?"
+                       r"(\d(?:\.\d+)?)(?![\d%]|\.\d)", re.I)
+MULTI_TEST = re.compile(r"bonferroni|holm|šidák|sidak|multiple[- ](?:testing|comparisons?)|family-?wise|harvey|pre-?registered", re.I)
 COSTS_YES = re.compile(r"(net of (?:\w+ )?costs|after (?:\w+ )?costs|transaction costs?|cost model|commission\w*|slippage|fees|"
                        r"half-spread|market impact|borrow cost|\bbps\b|costs modell?ed|costs_modeled)", re.I)
 COSTS_NO = re.compile(r"(before costs|gross of costs|ignor\w+ costs|no transaction costs|costs? (?:are|were) not (?:included|modell?ed))", re.I)
@@ -112,6 +126,42 @@ def result_kind(e: Experiment, doc_kind: str | None) -> str | None:
     if synthetic_result(e.name, x.get("statement"), x.get("row"), e.variant_of, x.get("section"), e.location):
         return "synthetic_demo"
     return doc_kind
+
+
+def _section_path(section: str | None) -> list[str]:
+    return [C._clean_md(p).lower() for p in (section or "").split(" > ") if p.strip()]
+
+
+def stated_bars(chunks: list) -> list[dict]:
+    """The t-statistic bars a document sets itself, each with the section it is stated in and its sentence."""
+    out = []
+    for ch in chunks:
+        for _, s in C.statements(ch.text):
+            for m in BAR_VALUE.finditer(s):
+                value = float(m.group(3))
+                explicit_t = bool(m.group(2)) or (m.group(1).lower() == "bar" and re.search(r"\bt\s*=", s[:m.start()]))
+                if 1.6 <= value <= 5 and (explicit_t or MULTI_TEST.search(s)):
+                    out.append({"path": _section_path(ch.heading), "value": value, "sentence": s[:400]})
+    return out
+
+
+def bar_for(section: str | None, bars: list[dict]) -> dict | None:
+    """The bar stated in a result's own section or a section above it: the nearest one, the strictest if a section
+    states several."""
+    path = _section_path(section)
+    hits = [b for b in bars if path[:len(b["path"])] == b["path"]]
+    return max(hits, key=lambda b: (len(b["path"]), b["value"])) if hits else None
+
+
+def said_in_sample(e: Experiment) -> str | None:
+    """The words in which a result's write-up calls it in-sample (its sentence or the comment after it), if it does."""
+    x = e.extra or {}
+    for part in (e.name, x.get("statement"), e.variant_of, x.get("after")):
+        m = IN_SAMPLE_SAID.search(part or "")
+        if m:                                   # quoted from the start of its sentence (at most 160 characters before)
+            cut = part.rfind(". ", 0, m.start())
+            return part[max(cut + 2 if cut >= 0 else 0, m.start() - 160):m.end() + 60].strip()
+    return None
 
 
 # ----------------------------------------------------------------------------------------- results files
@@ -602,17 +652,28 @@ def _strip_unit(h: str) -> str:
 def from_text(chunks: list, rel: str) -> list[Experiment]:
     out: list[Experiment] = []
     seen = set()
+    def strong_of(metrics):
+        return [k for k in metrics if k in C.RETURN_METRICS or k in ("t_stat", "p_value", "ic", "hit_rate", "brier", "r2")]
+
     for ch in chunks:
         role = C.section_role(ch.heading or "")
         unusable = section_verdict(ch.heading)
-        for off, stmt in C.statements(ch.text):
+        sts = C.statements(ch.text)
+        for k, (off, stmt) in enumerate(sts):
             if len(stmt) > 700:
                 continue
             hm = HYPOTHESIS.search(stmt)
             metrics = C.text_metrics(stmt)
-            strong = [k for k in metrics if k in C.RETURN_METRICS or k in ("t_stat", "p_value", "ic", "hit_rate", "brier", "r2")]
+            strong = strong_of(metrics)
             if not hm and len(strong) < 2 and not (strong and role in ("summary", "findings", "verdict")):
                 continue
+            # the author's comment on this result: the rest of its paragraph (sentences share the paragraph's line), up
+            # to the next sentence that states a result of its own
+            after = []
+            for off2, s2 in sts[k + 1:]:
+                if off2 != off or strong_of(C.text_metrics(s2)):
+                    break
+                after.append(s2)
             key = (hm.group(1).upper() if hm else None, tuple(sorted(metrics.items())))
             if key in seen:
                 continue
@@ -622,7 +683,8 @@ def from_text(chunks: list, rel: str) -> list[Experiment]:
                                   hypothesis=hm.group(1).upper() if hm else None,
                                   verdict=unusable or (_norm_verdict(hm.group(2)) if hm else None), location=rel,
                                   line=(ch.line_start or 1) + off,
-                                  extra={"statement": C._clean_md(stmt)[:600], "section": ch.heading or ""}))
+                                  extra={"statement": C._clean_md(stmt)[:600], "section": ch.heading or "",
+                                         "after": " ".join(after)[:600]}))
     return out[:60]
 
 
