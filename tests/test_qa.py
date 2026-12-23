@@ -174,11 +174,37 @@ def test_an_out_of_sample_pass_is_one_its_write_up_supports(tmp_path, monkeypatc
     assert "costs excluded" in line("Before costs")
     assert "IC only, no return stated" in line("widget ranking")
     assert "Trading only when" not in res["answer"]
-    assert any(n.endswith(": 1 result that its own write-up calls in-sample.") for n in res["notes"])
+    assert any(n.endswith(": 1 result that its own write-up calls in-sample or puts in a table's in-sample, training or "
+                          "validation column.") for n in res["notes"])
     timing = db.one("SELECT oos, flags FROM experiments WHERE name LIKE 'Trading only when%'")
     assert timing["oos"] == 0 and {f["flag"]: f["status"] for f in json.loads(timing["flags"])}["in_sample_only"] == "detected"
     row = db.one("SELECT reproducibility, flags FROM experiments WHERE name LIKE '%gadget spread%'")
     assert json.loads(row["reproducibility"])["bar"] == 2.87 and "below_author_bar" in row["flags"]
+
+
+def test_a_tables_test_column_is_out_of_sample_and_its_validation_column_is_not(tmp_path, monkeypatch):
+    from quant_terminal import sync
+    proj = tmp_path / "ws" / "rank-lab"                                                    # a made-up project
+    (proj / "reports").mkdir(parents=True)
+    (proj / "README.md").write_text("# Rank lab\n\nCross-sectional ranking research on widget makers.\n", encoding="utf-8")
+    (proj / "quant-terminal.yaml").write_text("name: Rank lab\ncategory: quant_trading\n", encoding="utf-8")
+    (proj / "reports" / "rankers.md").write_text(
+        "# Widget rankers\n\n## Out-of-sample results\n\nAll figures are net of costs.\n\n"
+        "| Ranker | Validation Sharpe | Test Sharpe | t test |\n|---|---:|---:|---:|\n"
+        "| widget ranker | 1.35 | 0.58 | 2.65 |\n| gadget ranker | 0.92 | -0.11 | -0.48 |\n", encoding="utf-8")
+    s = _settings(tmp_path, monkeypatch)
+    assert sync.run(s, trigger="test", only={"local"})["status"] in ("ok", "partial")
+    db = DB(s.db_path)
+    rows = {r["name"].split(" — ")[-1]: r for r in db.all("SELECT name, oos, metrics, flags FROM experiments")}
+    assert json.loads(rows["widget ranker (Test)"]["metrics"]) == {"sharpe": 0.58, "t_stat": 2.65}
+    assert rows["widget ranker (Test)"]["oos"] == 1 and rows["widget ranker (Validation)"]["oos"] == 0
+    assert "in_sample_only" in rows["widget ranker (Validation)"]["flags"]          # whatever its heading says
+    res = Answerer(db, s).h_oos_alpha("Which strategies work out of sample?", NONE)
+    passing = res["answer"].split("**Passing**")[1].split("**Tested")[0]
+    assert "widget ranker (Test)" in passing and "Validation" not in res["answer"]
+    assert "did not hold**: Rank lab" in res["answer"]                              # the gadget ranker's test Sharpe is negative
+    assert any(n.endswith(": 2 results that their own write-up calls in-sample or put in a table's in-sample, training or "
+                          "validation column.") for n in res["notes"])
 
 
 def test_a_result_whose_report_states_costs_is_not_flagged_for_its_bare_table(tmp_path, monkeypatch):

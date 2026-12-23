@@ -26,7 +26,7 @@ from .taxonomy import Taxonomy
 from .textproc import Parsed
 from .util import HttpClient, dumps, loads, log, now_iso, read_text, sha1, slugify
 
-EXTRACTOR_VERSION = "2026-12-23.1"
+EXTRACTOR_VERSION = "2026-12-23.2"
 
 
 class SyncLocked(RuntimeError):

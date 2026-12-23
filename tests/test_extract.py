@@ -215,6 +215,68 @@ def test_table_rows_take_the_alpha_t_the_net_column_and_their_own_p():
                                                                        "Table — WIDG (aum_usd 2,000,000,000)"]
 
 
+def test_a_column_that_names_a_statistic_and_a_variant():
+    assert X._variant_col("IC core") == ("ic", "core") and X._variant_col("t +gadget") == ("t_stat", "+gadget")
+    assert X._variant_col("Long-short Sharpe core") == ("sharpe", "core") and X._variant_col("Live Sharpe") == ("sharpe", "Live")
+    assert X._variant_col("Net Sharpe, high fees (t)") == ("sharpe", "high fees")
+    assert X._variant_col("Other: α t") == ("t_stat", "Other") and X._variant_col("MAE holdout (pp)") == ("mae", "holdout")
+    assert X._variant_col("Net t (NW)") is None and X._variant_col("IC_widget") is None      # a data frame's column name
+    # before costs, a comparison, a dispersion, the bound of an interval and a rate name no variant
+    for header in ("Gross Sharpe, day 2", "DM t vs widget model", "PnL − baseline (paired) $", "PnL s.d. over runs",
+                   "Sharpe lo", "Sharpe p95", "PnL per trade", "Alpha 2020 on t"):
+        assert X._variant_col(header) is None, header
+
+
+def test_each_variant_of_a_row_is_a_result_of_its_own():
+    md = ("### Do gadget features add anything?\n\n"
+          "| Model | IC core | IC +gadget | t core | t +gadget | Long-short Sharpe core | Long-short Sharpe +gadget |\n"
+          "|---|---:|---:|---:|---:|---:|---:|\n"
+          "| widget ranker | 0.041 | 0.044 | +2.65 | +2.81 | -0.07 | 0.13 |\n"
+          "| empty book | n/a | n/a | n/a | n/a | -0.31 | n/a |\n")
+    got = {e.name: e.metrics for e in X.from_markdown_tables(md, "ml.md")}
+    assert got == {"Do gadget features add anything? — widget ranker (core)": {"ic": 0.041, "t_stat": 2.65, "sharpe": -0.07},
+                   "Do gadget features add anything? — widget ranker (+gadget)": {"ic": 0.044, "t_stat": 2.81, "sharpe": 0.13},
+                   "Do gadget features add anything? — empty book (core)": {"sharpe": -0.31}}
+    # a t right after a variant's alpha is that alpha's; the row keeps its own return and the t of its own column
+    md = ("| Portfolio | Return/yr | t | Factor α/yr | α t | Other: α/yr | Other: α t |\n|---|---|---|---|---|---|---|\n"
+          "| widget buys | 2.3% | +1.15 | 3.7% | +1.75 | -0.6% | -0.35 |\n")
+    got = {e.name: e.metrics for e in X.from_markdown_tables(md, "buys.md")}
+    assert got == {"Table — widget buys": {"ann_return": 2.3, "t_stat": 1.15},
+                   "Table — widget buys (Factor)": {"alpha": 3.7, "t_stat": 1.75},
+                   "Table — widget buys (Other)": {"alpha": -0.6, "t_stat": -0.35}}
+    # a t in the brackets of a '(t)' column is its variant's; a changed figure ('published → corrected') is no value
+    md = ("| Book | Net per year, low fees | Net Sharpe, low fees (t) | Net Sharpe, high fees |\n|---|---|---|---|\n"
+          "| WIDG | +1.7% | 0.33 (2.45) | 0.14 |\n| GADG | −0.7% → −0.6% | −0.21 → −0.19 | −0.43 |\n")
+    got = {e.name: e.metrics for e in X.from_markdown_tables(md, "fees.md")}
+    assert got == {"Table — WIDG (low fees)": {"ann_return": 1.7, "sharpe": 0.33, "t_stat": 2.45},
+                   "Table — WIDG (high fees)": {"sharpe": 0.14}, "Table — GADG (high fees)": {"sharpe": -0.43}}
+
+
+def test_variant_columns_need_a_second_variant():
+    def variants(md):
+        return [e.extra.get("variant") for e in X.from_markdown_tables(md, "x.md") if e.extra.get("variant")]
+    row = "|---|---|---|\n| WIDG | 0.41 | 0.29 |\n"
+    assert variants("| Book | Gross Sharpe, day 1 | Gross Sharpe, day 2 |\n" + row) == []       # before costs
+    assert variants("| Book | Sharpe vs widget | Sharpe vs gadget |\n" + row) == []           # comparisons
+    assert variants("| Book | Ensemble Sharpe | Hit rate |\n" + row) == []                   # one variant is no grid
+    assert variants("| Book | Live Sharpe | Paper Sharpe |\n" + row) == ["Live", "Paper"]
+    # cells that state their own t under '(t)', or open with a verdict
+    md = ("| Book | 3-factor alpha (t) | 4-factor alpha (t) |\n|---|---|---|\n| WIDG | +1.1% (2.6) | +0.8% (1.9) |\n"
+          "| GADG | Rejected: -0.2% (-0.4) | -0.5% (-0.9) |\n")
+    got = {e.name: (e.metrics, e.verdict) for e in X.from_markdown_tables(md, "f.md")}
+    assert got == {"Table — WIDG (3-factor)": ({"alpha": 1.1, "t_stat": 2.6}, None),
+                   "Table — WIDG (4-factor)": ({"alpha": 0.8, "t_stat": 1.9}, None),
+                   "Table — GADG (3-factor)": ({"alpha": -0.2, "t_stat": -0.4}, "rejected"),
+                   "Table — GADG (4-factor)": ({"alpha": -0.5, "t_stat": -0.9}, None)}
+
+
+def test_a_training_or_validation_column_is_in_sample_and_a_test_column_out_of_sample():
+    md = ("## Walk-forward results\n\n| Model | Train IC | Test IC | Validation Sharpe | Test Sharpe |\n|---|---|---|---|---|\n"
+          "| gadget model | 0.061 | 0.023 | 0.95 | 0.27 |\n")
+    got = {e.extra["variant"]: e.extra["sample"] for e in X.from_markdown_tables(md, "wf.md")}
+    assert got == {"Train": "in", "Test": "out", "Validation": "in"}
+
+
 def test_results_file_json():
     raw = '[{"name": "momentum", "metrics": {"sharpe": 0.8, "t_stat": 2.4}, "oos": true, "costs": "stated"}]'
     exps, strategies = X.from_results_file("results/terminal_experiments.json", "json", raw)

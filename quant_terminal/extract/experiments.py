@@ -350,6 +350,19 @@ ESTIMATE_HEADER = re.compile(r"^(?:estimate|effect|coefficient|difference)\b", r
 GENERIC_HEADER = re.compile(r"(?:results?|values?|findings?|answers?|outcomes?|evidence|estimates?|statistics?|numbers?|"
                             r"figures?|summary|details?|what (?:it|we|i) found)?", re.I)
 STRONG_NAMED = C.RETURN_METRICS | {"ic", "hit_rate", "brier", "r2"}
+# A column that names a statistic and a variant of its row: 'IC core' | 'IC +gadget' | 't core' | 't +gadget', 'Live
+# Sharpe' | 'Paper Sharpe', 'MAE train' | 'MAE holdout', 'Net Sharpe, low fees' | 'Net Sharpe, high fees'. Each variant
+# of a row is a result of its own (_variant_grid). A figure before costs, a comparison, a dispersion, the bound of an
+# interval or a rate names no variant ('Gross Sharpe, day 2', 'DM t vs widget model', 'PnL s.d. over runs',
+# 'Sharpe lo' | 'Sharpe hi', 'Sharpe p95', 'PnL per trade').
+VARIANT_STATS = C.RETURN_METRICS | {"ic", "hit_rate", "brier", "r2", "mae", "rmse", "mape", "auc", "log_loss", "accuracy"}
+VARIANT_UNIT = re.compile(r"[$€£×x]|bps?|pp|cents?|usd", re.I)
+VARIANT_COST = re.compile(r"net|net of costs|(?:after|before) costs?", re.I)
+VARIANT_NOT = re.compile(r"\b(?:s\.?d|s\.?e|std|stdev|ci|sign|share|drag|bounds?)\b|^(?:per|each|an?)\b|"
+                         r"^(?:lo|hi|lower|upper|lb|ub|min|max|[pq]\d{1,3}|\d{1,2}(?:\.\d+)?(?:th)?)$", re.I)
+# the sample a variant is measured on: a training, development or validation sample is no out-of-sample test
+SAMPLE_IN = re.compile(r"is|in[- ]sample|train(?:ing)?|dev(?:elopment)?|fit|estimation|calibration|formation|val(?:idation)?", re.I)
+SAMPLE_OUT = re.compile(r"oos|out[- ]of[- ]sample|test(?:ing)?(?: set| split| period)?|hold-?out|forward", re.I)
 
 
 def table_verdict(text: str) -> tuple[str | None, str]:
@@ -450,13 +463,14 @@ def _old_cols(clean: list[str]) -> set[int]:
     return old | set(range(first, c))
 
 
-def _inline_table(heading: str, header: list[str], body: list, mcols: dict, rel: str, max_rows: int) -> list[Experiment]:
+def _inline_table(heading: str, header: list[str], body: list, mcols: dict, rel: str, max_rows: int,
+                  skip: set = frozenset()) -> list[Experiment]:
     """A table whose header names no statistic. A cell is a result when it states a t-statistic or a p-value (or two named
     statistics); the row label (and a 'Hypothesis' or 'Test' column) names it, a 'Verdict' column or the cell's own
     opening word gives its verdict. Columns of expectations, sources or notes hold no result, and next to a 'Corrected'
-    column the first-run figures are not results either. The number a cell opens with is the statistic the label (or
-    else the header) names, otherwise an 'estimate'. A result's name carries its column's header unless the header
-    says nothing ('Result')."""
+    column the first-run figures are not results either; nor do the columns in skip (a table's variant columns, read
+    by _variant_results). The number a cell opens with is the statistic the label (or else the header) names, otherwise
+    an 'estimate'. A result's name carries its column's header unless the header says nothing ('Result')."""
     clean = [C._clean_md(h) for h in header]
     vcol = next((j for j, h in enumerate(clean) if j and VERDICT_HEADER.match(h)), None)
     label_cols = [0] + ([1] if len(clean) > 2 and LABEL_HEADER.match(clean[1]) else [])
@@ -464,7 +478,8 @@ def _inline_table(heading: str, header: list[str], body: list, mcols: dict, rel:
     ncols = {j for j, n in mcols.items() if n == "n_obs"}
     ecol = next((j for j, h in enumerate(clean) if j and ESTIMATE_HEADER.match(h)), None)
     values = [j for j in range(1, len(clean)) if j not in label_cols and j != vcol and j not in ncols and j != ecol
-              and not SKIP_HEADER.search(clean[j]) and not SKIP_HEADER.search(_strip_unit(clean[j])) and j not in old]
+              and not SKIP_HEADER.search(clean[j]) and not SKIP_HEADER.search(_strip_unit(clean[j])) and j not in old
+              and j not in skip]
     rows = []
     for ln, cells in body[:max_rows]:
         if len(cells) != len(header):
@@ -596,6 +611,142 @@ def _metric_row(cells: list[str], header: list[str], mcols: dict, tcols: list[in
     return metrics, src
 
 
+def _variant_col(header: str) -> tuple[str, str] | None:
+    """(statistic, variant) for a column header that names both: 'IC core' -> ('ic', 'core'), 't +gadget' -> ('t_stat',
+    '+gadget'), 'Long-short Sharpe core' -> ('sharpe', 'core'), 'Live Sharpe' -> ('sharpe', 'Live'), 'Net Sharpe, high
+    fees (t)' -> ('sharpe', 'high fees'), 'Other: α t' -> ('t_stat', 'Other'). The words after the statistic name the
+    variant, else the words before it; a qualifier before it ('Long-short', 'Net') is the statistic's own, and a header
+    that ends in t or p is a t or p of the statistic before it. The column names of a printed data frame are left to
+    the rules above: their suffixes qualify the statistic more often than they name a variant ('ic_widget',
+    'rmse_log', 'sharpe_lo')."""
+    clean = C._clean_md(header)
+    if _contrast(clean) or re.search(r"\bgross\b", clean, re.I):
+        return None
+    text = _strip_unit(clean)
+    if not re.search(r"\s", text):
+        return None
+    stat = C.metric_name(text, table=True)
+    if stat in ("t_stat", "p_value"):
+        text = re.sub(r"[\s_\-]+[tp](?:[-_ ]?(?:stat(?:istic)?s?|val(?:ue)?))?$", "", text, flags=re.I)
+    else:
+        stat = None
+    toks = [t for t in re.split(r"[\s,:;]+", text) if t and not VARIANT_UNIT.fullmatch(t)]
+    if any(t.lower() in ("t", "p") for t in toks[1:]):
+        return None                                       # 'Alpha 2020 on t': a t or p of a column, not a variant
+    span = None
+    for n in (3, 2, 1):
+        for a in range(len(toks) - n + 1):
+            name = C.metric_name(" ".join(toks[a:a + n]), table=True)
+            # 'Other α t base' is no t of a statistic 'Other α': its statistic is 'α t', and its variant 'base'
+            if name and not (n > 1 and name in ("t_stat", "p_value") and not C.metric_name(" ".join(toks[a:a + n - 1]), table=True)):
+                span = (a, n, name)
+                break
+        if span:
+            break
+    if span:
+        a, n, name = span
+        label, stat = " ".join(toks[a + n:]) or " ".join(toks[:a]), stat or name
+    elif stat:
+        label = " ".join(toks)                            # 'core t', 'Holm p': the words before the t or p
+    else:
+        return None
+    if not label or VARIANT_COST.fullmatch(label) or VARIANT_NOT.search(label) or len(label) > 30 or len(label.split()) > 4:
+        return None
+    return stat, label
+
+
+def _grid_holds(grid: dict) -> bool:
+    """Two or more variants state a statistic of a result, and some statistic is stated for two of them."""
+    strong = [s for s in (set(g["cols"]) & VARIANT_STATS for g in grid.values()) if s]
+    return len(strong) >= 2 and any(sum(x in s for s in strong) >= 2 for x in set().union(*strong))
+
+
+def _variant_grid(header: list[str], cur: dict, skip: set) -> dict:
+    """A table's variant columns, {variant: {'label': as written, 'cols': {statistic: column}}}, when they make a grid
+    (_grid_holds), else {}. A t or p column carries its variant ('t core'), and a t right after a variant's statistic
+    that names that statistic is the variant's t ('Factor α/yr | α t'). Columns of expectations, sources or notes and a
+    verdict column hold no variant."""
+    found: dict = {}
+    for j, h in enumerate(header):
+        clean = C._clean_md(h)
+        if (not j or j in skip or (cur.get(j) and cur[j] not in ("t_stat", "p_value")) or VERDICT_HEADER.match(clean)
+                or SKIP_HEADER.search(clean) or SKIP_HEADER.search(_strip_unit(clean))):
+            continue
+        vc = _variant_col(clean)
+        if vc:
+            found.setdefault(vc[1].lower(), {"label": vc[1], "cols": {}})["cols"].setdefault(vc[0], j)
+    grid = {k: g for k, g in found.items() if set(g["cols"]) & VARIANT_STATS}
+    if not _grid_holds(grid):
+        return {}
+    taken = {j for g in grid.values() for j in g["cols"].values()}
+    for j, n in cur.items():
+        if n not in ("t_stat", "p_value") or j in taken or j in skip:
+            continue
+        base = re.sub(r"[\s_\-]+[tp](?:[-_ ]?(?:stat(?:istic)?s?|val(?:ue)?))?$", "", _strip_unit(C._clean_md(header[j])))
+        owner = C.metric_name(base, table=True) if base else None
+        g = next((g for g in grid.values() if owner and g["cols"].get(owner) == j - 1 and n not in g["cols"]), None)
+        if g:
+            g["cols"][n] = j
+    return grid
+
+
+def _variant_results(heading: str, section: str, header: list[str], body: list, grid: dict, used: set, vcol: int | None,
+                     rel: str, max_rows: int) -> list[Experiment]:
+    """One result per row and variant of a table's variant columns, named '<row> (<variant>)'. Each statistic is its
+    column's first number (after a verdict the cell opens with), and a t in a cell's brackets under '(t)' is the
+    variant's; a cell that states a change ('-0.21 → -0.19', a published and a corrected figure) gives no value. A
+    variant measured on a training, development or validation sample is marked in-sample, one on a test or holdout
+    sample out-of-sample."""
+    clean = [C._clean_md(h) for h in header]
+    gcols = {j for g in grid.values() for j in g["cols"].values()}
+    rows = []
+    for ln, cells in body[:max_rows]:
+        if len(cells) != len(header):
+            continue
+        texts = [C._clean_md(c) for c in cells]
+        found = {}
+        for key, g in grid.items():
+            metrics: dict = {}
+            said = None                                    # a verdict a cell of the variant opens with
+            for stat, j in sorted(g["cols"].items(), key=lambda x: x[1]):
+                word, rest = table_verdict(texts[j])
+                if re.search(r"→|->", rest):
+                    continue
+                said = said or word
+                v = C.to_float(rest.split(" ")[0]) if rest else None
+                if v is not None and plausible_metric(stat, v):
+                    metrics.setdefault(stat, v)
+                if stat not in ("t_stat", "p_value"):
+                    for k, x in _cell_stats(rest, clean[j]).items():
+                        if k in ("t_stat", "p_value"):
+                            metrics.setdefault(k, x)
+            if set(metrics) & VARIANT_STATS:
+                found[key] = (metrics, said)
+        if found:
+            rows.append((ln, cells, texts, found))
+    if not rows:
+        return []
+    lcol = 1 if len(header) > 2 and 1 not in used | gcols and LABEL_HEADER.match(clean[1]) else None
+    extra = _distinguishing_cols([t for _, _, t, _ in rows], [0] + ([lcol] if lcol else []), used | gcols | {vcol}, header)
+    out = []
+    for ln, cells, texts, found in rows:
+        label = ": ".join(t for t in (re.sub(r"[*_`]", "", cells[0]), texts[lcol] if lcol else "") if t) or f"row {ln}"
+        if extra:
+            label += f" ({', '.join(_label_part(texts[j], header[j]) for j in extra)})"
+        hyp = re.match(r"(H\d{1,2}[a-z]?(?:-[a-z0-9]+)*)\b", label, re.I)
+        verdict = section_verdict(heading) or (table_verdict(texts[vcol])[0] if vcol is not None else None)
+        for key, (metrics, said) in found.items():
+            g = grid[key]
+            sample = "in" if SAMPLE_IN.fullmatch(g["label"]) else "out" if SAMPLE_OUT.fullmatch(g["label"]) else None
+            stmt = f"{label} ({g['label']}): " + "; ".join(f"{clean[j]} {texts[j]}" for j in sorted(g["cols"].values()))
+            out.append(Experiment(name=f"{heading or 'Table'} — {label} ({g['label']})"[:200], source_kind="report_table",
+                                  metrics=metrics, hypothesis=hyp.group(1).upper() if hyp else None, verdict=verdict or said,
+                                  location=rel, line=ln, variant_of=heading or None,
+                                  extra={"columns": header[:12], "section": section, "row": " | ".join(texts),
+                                         "statement": stmt[:600], "variant": g["label"], "sample": sample}))
+    return out
+
+
 def from_markdown_tables(text: str, rel: str, max_tables: int = 40, max_rows: int = 25) -> list[Experiment]:
     lines = text.splitlines()
     out: list[Experiment] = []
@@ -614,20 +765,28 @@ def from_markdown_tables(text: str, rel: str, max_tables: int = 40, max_rows: in
                 path = [(n, h) for n, h in path if n < len(hm.group(1))] + [(len(hm.group(1)), heading)]
         if TABLE_ROW.match(line) and i + 1 < len(lines) and re.match(r"^\s*\|?\s*:?-{2,}", lines[i + 1]):
             header = [c.strip() for c in TABLE_ROW.match(line).group(1).split("|")]
-            mcols = {j: C.metric_name(_strip_unit(h), table=True) for j, h in enumerate(header) if C.metric_name(_strip_unit(h), table=True)}
+            cur = {k: C.metric_name(_strip_unit(h), table=True) for k, h in enumerate(header)}
             j = i + 2
             body = []
             while j < len(lines) and TABLE_ROW.match(lines[j]):
                 body.append((j + 1, [c.strip() for c in TABLE_ROW.match(lines[j]).group(1).split("|")]))
                 j += 1
             old = _old_cols([C._clean_md(h) for h in header])      # next to 'corrected' figures, the first run's
-            mcols = _result_cols(header, {k: n for k, n in mcols.items() if k not in old})
+            section = " > ".join(h for _, h in path)
+            vcol = next((k for k, h in enumerate(header) if k and VERDICT_HEADER.match(C._clean_md(h))), None)
+            # a statistic beside a variant of the row ('IC core | IC +gadget | t core | t +gadget'): those columns state
+            # the variants' results (below), not the row's
+            grid = _variant_grid(header, cur, old) if body else {}
+            gcols = {k for g in grid.values() for k in g["cols"].values()}
+            mcols = _result_cols(header, {k: n for k, n in cur.items() if n and k not in old and k not in gcols})
             strong = [k for k, n in mcols.items() if n not in ("n_obs", "volatility", "corr", "beta")]
+            counted = False
             if strong:
                 tables += 1
-                vcol = next((k for k, h in enumerate(header) if k and VERDICT_HEADER.match(C._clean_md(h))), None)
+                counted = True
                 # a column that names no statistic but says its brackets hold t ('Slope, bp (t)'): '+125 (2.15)'
-                tcols = [k for k, h in enumerate(header) if k and k not in mcols and k not in old and HEADER_T.search(h)]
+                tcols = [k for k, h in enumerate(header) if k and k not in mcols and k not in old and k not in gcols
+                         and HEADER_T.search(h)]
                 rows = []
                 for ln, cells in body[:max_rows]:
                     if len(cells) != len(header):
@@ -650,15 +809,20 @@ def from_markdown_tables(text: str, rel: str, max_tables: int = 40, max_rows: in
                     verdict = section_verdict(heading) or (table_verdict(C._clean_md(cells[vcol]))[0] if vcol is not None else None)
                     out.append(Experiment(name=f"{heading or 'Table'} — {label}"[:200], source_kind="report_table",
                                           metrics=metrics, verdict=verdict, location=rel, line=ln, variant_of=heading or None,
-                                          extra={"columns": header[:12], "section": " > ".join(h for _, h in path),
-                                                 "row": " | ".join(tx)}))
+                                          extra={"columns": header[:12], "section": section, "row": " | ".join(tx)}))
             elif body:
-                found = _inline_table(heading, header, body, mcols, rel, max_rows)
+                found = _inline_table(heading, header, body, mcols, rel, max_rows, skip=gcols)
                 for x in found:
-                    x.extra["section"] = " > ".join(h for _, h in path)
+                    x.extra["section"] = section
                 if found:
                     tables += 1
+                    counted = True
                     out += found
+            if grid:
+                found = _variant_results(heading, section, header, body, grid, set(mcols) | old, vcol, rel, max_rows)
+                if found and not counted:
+                    tables += 1
+                out += found
             i = j
             continue
         i += 1

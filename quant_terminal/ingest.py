@@ -344,11 +344,18 @@ def store_experiment(ctx: Ctx, e: X.Experiment, project_id, doc_id, doc_key: str
     # and never when its write-up calls it in-sample ('a walk-forward filter ...; still, this is an in-sample result')
     own_text = f"{e.name} {(e.extra or {}).get('statement', '')} {(e.variant_of or '')}"
     in_sample = X.said_in_sample(e)
-    explicit_oos = not in_sample and (bool(((e.extra or {}).get("explicit") or {}).get("oos"))
-                                      or bool(X.OOS.search(own_text) and not X.IN_SAMPLE_ONLY.search(own_text)))
-    oos_scope = "explicit" if explicit_oos else ("document" if ctxd.get("oos") and not in_sample else None)
+    # a table's training, development or validation column is no out-of-sample test, its test or holdout column is one
+    # ('Train IC | Test IC'), whatever the heading above the table says
+    sample = (e.extra or {}).get("sample")
+    explicit_oos = not in_sample and sample != "in" and (sample == "out" or bool(((e.extra or {}).get("explicit") or {}).get("oos"))
+                                                          or bool(X.OOS.search(own_text) and not X.IN_SAMPLE_ONLY.search(own_text)))
+    oos_scope = "explicit" if explicit_oos else ("document" if ctxd.get("oos") and not in_sample and sample != "in" else None)
     if in_sample:
         flags.append({"flag": "in_sample_only", "status": "detected", "detail": f"Its write-up calls it in-sample: {in_sample}"})
+    elif sample == "in":
+        flags.append({"flag": "in_sample_only", "status": "detected",
+                      "detail": f"Its table column is the {e.extra.get('variant')} sample, not an out-of-sample test: "
+                                f"{(e.extra.get('statement') or '')[:200]}"})
     elif has_return and not oos_scope:
         flags.append({"flag": "in_sample_only", "status": "possible", "detail": "No out-of-sample/walk-forward/holdout language found."})
     # the significance bar its write-up sets itself ('the Holm-adjusted bar is t = 2.87; only X clears it'): kept with the

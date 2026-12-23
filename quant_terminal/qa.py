@@ -645,8 +645,8 @@ class Answerer:
                 continue
             fl = [f for c in copies for f in (loads(c["flags"], []) or []) if f.get("status") in ("possible", "detected")]
             if any(f["flag"] == "in_sample_only" and f["status"] == "detected" for f in fl):
-                in_sample += 1              # its write-up calls it in-sample, whatever its heading says ('walk-forward ...')
-                continue
+                in_sample += 1              # its write-up calls it in-sample, or its table column is a training or validation
+                continue                    # sample, whatever its heading says ('walk-forward ...')
             flags = {f["flag"] for f in fl} - {"below_author_bar"}     # compared below with the t of all copies
             if why == "few":
                 flags.add(f"fewer than {MIN_OBS} observations")
@@ -713,9 +713,10 @@ class Answerer:
         if placebo:
             res["notes"].append(f"{placebo} placebo (control) rows were left out.")
         if in_sample:
+            one = in_sample == 1
             res["notes"].append(f"Not counted as out-of-sample tests, whatever their heading says: {in_sample} "
-                                f"result{'s' if in_sample != 1 else ''} that {'their' if in_sample != 1 else 'its'} own write-up "
-                                "calls in-sample.")
+                                f"result{'' if one else 's'} that {'its' if one else 'their'} own write-up calls in-sample or "
+                                f"put{'s' if one else ''} in a table's in-sample, training or validation column.")
         res["notes"] += self._superseded_note()
         return res
 
