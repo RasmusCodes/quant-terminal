@@ -33,6 +33,24 @@ def test_sdk_roundtrip(tmp_path, monkeypatch):
     assert sigs == {"NVDA": 1, "AMD": -1}
 
 
+def test_sdk_log_keeps_results_judged_by_counts():
+    """An SDK entry judged by counts (no t, p or other statistic the terminal names) is still a result: its verdict states
+    it and no statistic is made up for it, and a long log is read in full. Other results files still need a statistic."""
+    import json
+    from quant_terminal.extract import experiments as X
+    log = [{"name": "W1: widget counts", "metrics": {"n_supported": 7, "n_cases": 9}, "oos": True,
+            "result_kind": "statistical_study", "verdict": "Widget model beats the plain model for 7/9 cases."}]
+    log += [{"name": f"W{i + 2}", "metrics": {"t_stat": 0.1 * i}, "oos": False, "result_kind": "statistical_study"}
+            for i in range(80)]
+    exps, _ = X.from_results_file("results/terminal_experiments.json", "json", json.dumps(log))
+    assert len(exps) == 81
+    counted = exps[0]
+    assert counted.name.endswith("W1: widget counts") and counted.metrics == {}
+    assert counted.verdict.startswith("Widget model beats") and counted.extra["explicit"]["oos"] is True
+    other, _ = X.from_results_file("results/summary.json", "json", json.dumps(log))
+    assert len(other) == 59 and all(e.metrics for e in other)    # first 60 entries, less the one with no statistic
+
+
 def test_sdk_only_manifest_replaces_inferred_experiments(tmp_path, monkeypatch):
     """quant-terminal.yaml experiments: sdk_only -> the SDK log is the experiment list; results inferred from prose are kept but not
     shown, stay hidden across unchanged syncs, and come back when the flag goes."""

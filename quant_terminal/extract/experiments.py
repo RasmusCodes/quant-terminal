@@ -209,11 +209,21 @@ def _metrics_from_flat(flat: dict) -> dict:
     return metrics
 
 
+SDK_LOG_STEM = "terminal_experiments"          # the file terminal_sdk.log_experiment writes
+SDK_LOG_MAX = 500
+
+
 def from_results_file(rel: str, fmt: str, raw: str) -> tuple[list[Experiment], list[dict]]:
-    """Return (experiments, strategy registry entries)."""
+    """Return (experiments, strategy registry entries).
+
+    The SDK's own log (results/terminal_experiments.json, every entry a dict with a name and a metrics dict) is read
+    exactly as stated: each entry is one result, also when it is judged by counts ('7 of 9 cases') rather than
+    by a statistic the terminal names. Its verdict states the result, and no statistic is made up for it; up to
+    SDK_LOG_MAX entries are read. Other results files keep the stricter rule: a result needs a statistic."""
     exps: list[Experiment] = []
     strategies: list[dict] = []
     stem = rel.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    sdk_log = False
     try:
         if fmt in ("json", "yaml", "yml"):
             data = json.loads(raw) if fmt == "json" else yaml.safe_load(raw)
@@ -235,14 +245,17 @@ def from_results_file(rel: str, fmt: str, raw: str) -> tuple[list[Experiment], l
                                            verdict=file_verdict(v)))
     elif isinstance(data, list) and data and all(isinstance(x, dict) for x in data[:50]):
         keys = set().union(*[set(x) for x in data[:50]])
+        sdk_log = stem.lower() == SDK_LOG_STEM and all(isinstance(x, dict) and isinstance(x.get("metrics"), dict)
+                                                       and str(x.get("name") or "").strip() for x in data)
         if {"id", "label"} & keys and ({"description", "family", "note"} & keys):
             for x in data[:200]:
                 strategies.append({"key": str(x.get("id") or x.get("label")), "name": str(x.get("label") or x.get("id")),
                                    "family": x.get("family"), "description": x.get("description"),
                                    "costs_modeled": x.get("costs_modeled"), "first": x.get("first"), "last": x.get("last")})
-        for x in data[:60]:
+        for x in data[:SDK_LOG_MAX if sdk_log else 60]:
             mm = _metrics_from_flat(_flatten(x.get("metrics", x) if isinstance(x.get("metrics"), dict) else x))
-            if len([k for k in mm if k not in ("n_obs", "volatility", "corr", "beta")]) >= 1 and (len(mm) >= 2 or "metrics" in x):
+            if sdk_log or (len([k for k in mm if k not in ("n_obs", "volatility", "corr", "beta")]) >= 1
+                           and (len(mm) >= 2 or "metrics" in x)):
                 label = x.get("label") or x.get("name") or x.get("id") or x.get("strategy") or x.get("model")
                 explicit = {k: x[k] for k in ("oos", "costs", "result_kind", "hypothesis", "verdict", "period", "dataset") if k in x}
                 exps.append(Experiment(name=f"{stem}: {label}" if label else stem, source_kind="results_file", metrics=mm,
@@ -250,7 +263,7 @@ def from_results_file(rel: str, fmt: str, raw: str) -> tuple[list[Experiment], l
                                        verdict=explicit.get("verdict"), extra={"explicit": explicit} if explicit else {}))
     if fmt in ("csv", "tsv"):
         exps += _from_csv(rel, raw, stem, "\t" if fmt == "tsv" else ",")
-    return exps[:80], strategies
+    return exps[:SDK_LOG_MAX if sdk_log else 80], strategies
 
 
 def _from_csv(rel: str, raw: str, stem: str, delim: str) -> list[Experiment]:
