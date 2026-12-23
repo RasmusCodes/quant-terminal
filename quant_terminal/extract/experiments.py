@@ -209,17 +209,25 @@ def _metrics_from_flat(flat: dict) -> dict:
     return metrics
 
 
-SDK_LOG_STEM = "terminal_experiments"          # the file terminal_sdk.log_experiment writes
+SDK_LOG_PATH = "results/terminal_experiments.json"     # where terminal_sdk.log_experiment writes
 SDK_LOG_MAX = 500
+
+
+def is_sdk_log(rel: str) -> bool:
+    """The project's own SDK log: results/terminal_experiments.json at its root (where terminal_sdk.log_experiment writes).
+    A copy elsewhere (a web terminal's download folder, a website's published app) is an ordinary results file, so its
+    entries are neither counted twice nor filed under the project that holds the copy."""
+    return rel.replace("\\", "/").lower().removeprefix("./") == SDK_LOG_PATH
 
 
 def from_results_file(rel: str, fmt: str, raw: str) -> tuple[list[Experiment], list[dict]]:
     """Return (experiments, strategy registry entries).
 
-    The SDK's own log (results/terminal_experiments.json, every entry a dict with a name and a metrics dict) is read
-    exactly as stated: each entry is one result, also when it is judged by counts ('7 of 9 cases') rather than
-    by a statistic the terminal names. Its verdict states the result, and no statistic is made up for it; up to
-    SDK_LOG_MAX entries are read. Other results files keep the stricter rule: a result needs a statistic."""
+    The SDK's own log (results/terminal_experiments.json at the project root, every entry a dict with a name and a
+    metrics dict) is read exactly as stated: each entry is one result, also when it is judged by counts ('7 of 9 cases')
+    rather than by a statistic the terminal names. Its verdict states the result, and no statistic is made up for it; up
+    to SDK_LOG_MAX entries are read. Other results files, copies of the log elsewhere included, keep the stricter rule:
+    a result needs a statistic."""
     exps: list[Experiment] = []
     strategies: list[dict] = []
     stem = rel.rsplit("/", 1)[-1].rsplit(".", 1)[0]
@@ -245,8 +253,8 @@ def from_results_file(rel: str, fmt: str, raw: str) -> tuple[list[Experiment], l
                                            verdict=file_verdict(v)))
     elif isinstance(data, list) and data and all(isinstance(x, dict) for x in data[:50]):
         keys = set().union(*[set(x) for x in data[:50]])
-        sdk_log = stem.lower() == SDK_LOG_STEM and all(isinstance(x, dict) and isinstance(x.get("metrics"), dict)
-                                                       and str(x.get("name") or "").strip() for x in data)
+        sdk_log = is_sdk_log(rel) and all(isinstance(x, dict) and isinstance(x.get("metrics"), dict)
+                                          and str(x.get("name") or "").strip() for x in data)
         if {"id", "label"} & keys and ({"description", "family", "note"} & keys):
             for x in data[:200]:
                 strategies.append({"key": str(x.get("id") or x.get("label")), "name": str(x.get("label") or x.get("id")),

@@ -61,7 +61,10 @@ def publish_signals(rows: list[dict], path: str | Path = "terminal_signals.csv",
 def log_experiment(name: str, metrics: dict, path: str | Path = "results/terminal_experiments.json", oos: bool | None = None,
                    costs: str | None = None, result_kind: str | None = None, period: str | None = None,
                    hypothesis: str | None = None, verdict: str | None = None, dataset: str | None = None) -> Path:
-    """Append (or replace by name) one experiment. metrics keys: sharpe, alpha, t_stat, p_value, ic, hit_rate, ..."""
+    """Append (or replace by name) one experiment. metrics keys: sharpe, alpha, t_stat, p_value, ic, hit_rate, ...
+
+    The terminal reads results/terminal_experiments.json at the project root as the project's log; keep that path.
+    Copies of the file elsewhere (a download folder of a web app) are read as ordinary results files, not counted again."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     items = json.loads(p.read_text(encoding="utf-8")) if p.exists() else []

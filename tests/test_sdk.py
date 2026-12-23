@@ -51,6 +51,37 @@ def test_sdk_log_keeps_results_judged_by_counts():
     assert len(other) == 59 and all(e.metrics for e in other)    # first 60 entries, less the one with no statistic
 
 
+def test_copies_of_the_sdk_log_are_not_counted_again(tmp_path, monkeypatch):
+    """Only results/terminal_experiments.json at the project root is the project's log. A copy elsewhere (a web terminal's
+    download folder, a website's published app) is an ordinary results file, so each logged result appears once."""
+    from quant_terminal.extract import experiments as X
+    assert X.is_sdk_log("results/terminal_experiments.json") and X.is_sdk_log("Results\\Terminal_Experiments.json")
+    assert not X.is_sdk_log("web/data/results/terminal_experiments.json")
+    assert not X.is_sdk_log("apps/gizmo-lab/data/results/terminal_experiments.json")
+    proj = tmp_path / "ws" / "gizmo-lab"
+    proj.mkdir(parents=True)
+    (proj / "README.md").write_text("# Gizmo lab\n\nA made-up study of gizmos.\n", encoding="utf-8")
+    log = proj / "results" / "terminal_experiments.json"
+    terminal_sdk.log_experiment("G1 gizmo vs baseline", {"t_stat": 1.1, "p_value": 0.27}, path=log, oos=True,
+                                result_kind="statistical_study")
+    terminal_sdk.log_experiment("G2 gizmo counts", {"n_supported": 3, "n_cases": 5}, path=log, oos=True,
+                                result_kind="statistical_study", verdict="Gizmos win 3 of 5 cases.")
+    copy = proj / "web" / "data" / "results" / "terminal_experiments.json"
+    copy.parent.mkdir(parents=True)
+    copy.write_bytes(log.read_bytes())
+    terminal_sdk.write_manifest(proj, name="Gizmo lab", category="research_tools", experiments="sdk_only")
+    monkeypatch.setenv("QUANT_TERMINAL_WORKSPACE_ROOTS", str(tmp_path / "ws"))
+    s = config.load("private", tmp_path / "data")
+    r = sync.run(s, trigger="test", only={"local"})
+    assert r["status"] in ("ok", "partial"), r
+    db = DB(s.db_path)
+    pid = db.scalar("SELECT id FROM projects WHERE slug='gizmo-lab'")
+    active = db.all("SELECT e.name, e.source_kind, d.path FROM experiments e JOIN documents d ON d.id = e.document_id "
+                    "WHERE e.project_id=? AND e.status='active'", (pid,))
+    assert sorted(x["name"].rsplit(": ", 1)[-1] for x in active) == ["G1 gizmo vs baseline", "G2 gizmo counts"]
+    assert {(x["source_kind"], x["path"]) for x in active} == {("sdk", "results/terminal_experiments.json")}
+
+
 def test_sdk_only_manifest_replaces_inferred_experiments(tmp_path, monkeypatch):
     """quant-terminal.yaml experiments: sdk_only -> the SDK log is the experiment list; results inferred from prose are kept but not
     shown, stay hidden across unchanged syncs, and come back when the flag goes."""

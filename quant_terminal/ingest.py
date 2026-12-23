@@ -515,7 +515,7 @@ def _ingest_result(ctx: Ctx, source, project_id, root: Path, e: FileEntry, h: st
         else:
             row["first_seen"] = now_iso()
             doc_id = db.insert("documents", row)
-        sdk_file = e.rel.rsplit("/", 1)[-1].lower() == "terminal_experiments.json"
+        sdk_file = X.is_sdk_log(e.rel)          # the project's own log only, not copies of it elsewhere
         for ex in exps:
             # context from the project's README/report language is attached later (project pass); SDK files state it
             explicit = (ex.extra or {}).get("explicit") or {}
