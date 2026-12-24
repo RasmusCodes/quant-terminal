@@ -164,6 +164,285 @@ def said_in_sample(e: Experiment) -> str | None:
     return None
 
 
+# ----------------------------------------------------------------------------------------- results their write-up discounts
+# Post hoc: a result its write-up calls post hoc, exploratory, not pre-registered or chosen after seeing the data, in its
+# table row or a heading above it ('Post hoc: gadget window', 'Widget checks (exploratory)'), in its sentence before its
+# first statistic ('The post-hoc gadget book earns ...') or in a comment after it ('That split was chosen after seeing
+# the data'). Not a check made later ('..., and a post-hoc look at the fills agrees'), a reference to another study
+# ('unlike the exploratory gadget run') or a heading that names both kinds ('Registered and exploratory widget tests').
+POST_HOC = re.compile(r"\bpost[- ]hoc\b|\bexploratory\b|\b(?:not|non)[- ]?pre-?registered\b|"
+                      r"\b(?:chosen|picked|selected|decided|named|added|identified)\s+after\s+(?:the fact|seeing|looking)\b", re.I)
+POST_HOC_REF = re.compile(r"\b(?:without|excluding|outside|beyond|unlike|than|versus|vs\.?|other than)\b[^.;:()]{0,40}?"
+                          r"\b(?:the|an?|its|their|this|that)\s+(?:post[- ]hoc|exploratory)\b", re.I)
+POST_HOC_PAIR = re.compile(r"\b(?:confirmatory|(?:pre-?)?registered)\s+(?:and|&|or|vs\.?|versus)\s+(?:exploratory|post[- ]hoc)\b|"
+                           r"\b(?:exploratory|post[- ]hoc)\s+(?:and|&|or|vs\.?|versus)\s+(?:confirmatory|(?:pre-?)?registered)\b",
+                           re.I)
+# a multiple-testing correction a write-up applies to a result: 'Holm p 0.41', 'its Bonferroni p-value is 0.84', '(Holm
+# 0.66)', 'BH q 0.08', 'adjusted p = 0.2', '0.03 after Holm'. A bound ('Holm p < 0.05') states a rule or a pass. (A
+# bare 'BH' or 'FDR' before a number may be a buy-and-hold figure: those need their p or q.)
+ADJ_P = re.compile(r"(?:\b(?:holm|bonferroni|šidák|sidak|romano[- ]wolf|westfall[- ]young)(?:[- ](?:adjusted|corrected))?"
+                   r"(?:[^.;:\d()]{0,40}?\b[pq](?:[- ]?values?)?)?|"
+                   r"\b(?:hochberg|benjamini[- ]hochberg|bh|fdr)(?:[- ](?:adjusted|corrected))?[^.;:\d()]{0,40}?\b[pq](?:[- ]?values?)?|"
+                   r"\b(?:adjusted|corrected)[- ][pq](?:[- ]?values?)?|\bp[_-]?adj(?:usted)?\b)"
+                   r"(?:\s+(?:is|was|are|were|of))?\s*(<=|>=|=|<|>|≤|≥|≈)?\s*(\d+(?:\.\d+)?(?:e[-−]?\d+)?)(?![\d%]|\.\d)", re.I)
+ADJ_P_AFTER = re.compile(r"(?<![\d.])(\d*\.\d+)\s+(?:after|with|under)\s+(?:a\s+|the\s+)?"
+                         r"(?:holm|bonferroni|šidák|sidak|benjamini[- ]hochberg)\b", re.I)
+# a table column of adjusted p-values: 'Holm p', 'BH q (20d)', 'p (Holm, 4 tests)', 'Romano-Wolf p', 'adj. p'; a bare
+# 'Holm' or 'BH' column only beside a p column
+ADJ_HEADER = re.compile(r"\b(?:holm|bonferroni|šidák|sidak|hochberg|bh|fdr|romano[- ]wolf|westfall[- ]young|adj(?:usted|\.)?|"
+                        r"corrected)\b|\bp[_-]?adj\b", re.I)
+# a sentence (or the part after a semicolon) that comments on the result before it: 'That does not hold for gadgets ...',
+# 'With three names a side it is not significant (Holm p 0.33)'
+COMMENT_LEAD = re.compile(r"^\W*(?:this|that|these|those|it|its|which)\b|^[^.;]{0,60}?\b(?:it|its)\b", re.I)
+PAREN = {"(": 1, "[": 1, ")": -1, "]": -1}
+
+
+def _method(text: str) -> str:
+    for word, name in (("holm", "Holm"), ("bonferroni", "Bonferroni"), ("šidák|sidak", "Šidák"), ("romano", "Romano-Wolf"),
+                       ("westfall", "Westfall-Young"), ("benjamini|bh", "Benjamini-Hochberg"), ("hochberg", "Hochberg"),
+                       ("fdr", "FDR")):
+        if re.search(rf"\b(?:{word})", text, re.I):
+            return name
+    return "multiple-testing"
+
+
+def _first_stat(text: str) -> int | None:
+    """Where the first statistic a sentence states begins (a Sharpe ratio, a t, a p-value, a return a year ...)."""
+    starts = [m.start() for _, rx in C.TEXT_METRICS for m in [rx.search(text)] if m]
+    return min(starts) if starts else None
+
+
+def _segments(text: str, start: int) -> list[tuple[int, int]]:
+    """(start, end) of the clause holding position start and of each clause after it: a clause ends at a semicolon or a
+    sentence's end outside brackets ('(t 2.2; Holm p 0.3)' is one clause)."""
+    depth = 0
+    for ch in text[:start]:
+        depth = max(0, depth + PAREN.get(ch, 0))
+    out, a = [], 0
+    for i, ch in enumerate(text):
+        if i >= start:
+            depth = max(0, depth + PAREN.get(ch, 0))
+        if i < start or depth:
+            continue
+        if ch == ";" or (ch in ".!?" and re.match(r"\s+[A-Z(\"“*]|\s*$", text[i + 1:])):
+            out.append((a, i + 1))
+            a = i + 1
+    if a < len(text.rstrip()):
+        out.append((a, len(text)))
+    return out
+
+
+def _own_text(e: Experiment) -> tuple[str, str, list[str]]:
+    """A result's own words: (subject, clause, comments). The subject is its sentence up to its first statistic, the
+    clause runs on to the end of the clause holding that statistic, and the comments are the clauses after it that
+    speak of it (COMMENT_LEAD) and state no statistic of another result; a clause stating another result ends them.
+    A table result's words are its row label and cell."""
+    x = e.extra or {}
+    stmt = x.get("statement") or (e.name if e.source_kind in ("text", "hypothesis") else "")
+    first = _first_stat(stmt)
+    if first is None:
+        return (stmt if e.source_kind == "report_table" else ""), stmt, []
+    segs = _segments(stmt, first)
+    k = next((j for j, (a, b) in enumerate(segs) if a <= first < b), len(segs) - 1)
+    clause = stmt[:segs[k][1]] if segs else stmt
+    rest = [stmt[a:b].strip() for a, b in segs[k + 1:]]
+    after = x.get("after") or ""
+    rest += [after[a:b].strip() for a, b in _segments(after, 0)] if after else []
+    own = {n: f"{v:.3g}" for n, v in e.metrics.items() if isinstance(v, (int, float))}
+    comments = []
+    for seg in rest:
+        stats = C.text_metrics(seg)
+        if any(n != "p_value" and own.get(n) != f"{v:.3g}" for n, v in stats.items()):
+            break                                         # another result's statistics
+        if COMMENT_LEAD.search(seg):
+            comments.append(seg)
+    return stmt[:first], clause, comments
+
+
+def _quote(text: str, m) -> str:
+    cut = text.rfind(". ", 0, m.start())
+    return text[max(cut + 2 if cut >= 0 else 0, m.start() - 160):m.end() + 60].strip()
+
+
+def _post_hoc_in(text: str | None, bare: bool = False):
+    """The first word of text that calls something post hoc (POST_HOC), if any; with bare, not one in brackets."""
+    if not text or POST_HOC_PAIR.search(text):
+        return None
+    refs = [r.span() for r in POST_HOC_REF.finditer(text)]
+    for m in POST_HOC.finditer(text):
+        if any(a <= m.start() < b for a, b in refs):
+            continue
+        depth = 0
+        for ch in text[:m.start()] if bare else "":
+            depth = max(0, depth + PAREN.get(ch, 0))
+        if not depth:
+            return m
+    return None
+
+
+def _row_label(e: Experiment) -> str:
+    """A table result's own row label: its name after '<heading> — ' (a name is cut at 200 characters)."""
+    head = f"{e.variant_of or 'Table'} — "
+    return e.name[len(head):] if e.name.startswith(head) else "" if head.startswith(e.name) else e.name
+
+
+LABEL_STOP = {"the", "an", "of", "and", "or", "with", "without", "ex", "excluding", "in", "on", "at", "to", "for", "by",
+              "from", "vs", "only", "all", "every"}
+
+
+def _label_words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9][a-z0-9.+/-]*", text.lower()) if len(w) > 1 and w not in LABEL_STOP}
+
+
+def said_post_hoc(e: Experiment) -> tuple[str, str] | None:
+    """(the words, where) in which a result's write-up calls it post hoc or exploratory, if it does: 'row' for its own
+    table row, 'section' for a heading above it, 'sentence' for its own sentence or a comment on it. A heading does not
+    count for a result marked as a reference (link_restatements). A comment counts only when it says so of the result,
+    not in brackets after another clause ('But it leans on two names, and its edge came from one quarter
+    (exploratory).')."""
+    x = e.extra or {}
+    if e.source_kind == "report_table" and _post_hoc_in(_row_label(e)):
+        return C._clean_md(e.name)[:300], "row"
+    if not x.get("reference"):
+        for part in (x.get("section"), e.variant_of):
+            for seg in (part or "").split(" > "):
+                if _post_hoc_in(seg):
+                    return C._clean_md(seg)[:300], "section"
+    subject, _, comments = _own_text(e)
+    m = _post_hoc_in(subject)
+    if m:
+        return _quote(subject, m)[:300], "sentence"
+    for seg in comments:
+        if _post_hoc_in(seg, bare=True):
+            return seg[:300], "sentence"
+    return None
+
+
+def _adjusted(m, text: str, method: str | None = None) -> dict | None:
+    """An adjusted p-value read by ADJ_P (or a table cell), if it is one: {'method', 'p', 'p_text', 'bound', 'quote'}."""
+    bound, raw = (m.group(1), m.group(2)) if m.re is ADJ_P else (None, m.group(1))
+    v = C.to_float(raw.replace("−", "-"))
+    if v is None or not 0 <= v <= 1:
+        return None
+    return {"method": method or _method(m.group(0)), "p": v, "p_text": raw, "bound": bound, "quote": _quote(text, m)[:300]}
+
+
+def stated_corrections(e: Experiment) -> list[dict]:
+    """The multiple-testing corrections a result's write-up states for it: in an adjusted-p column of its table row, or
+    in its own clause or a comment on it (the first one each states)."""
+    x = e.extra or {}
+    out = list(x.get("adjusted_p") or [])
+    _, clause, comments = _own_text(e)
+    for text in [clause] + comments:
+        hits = sorted((m for rx in (ADJ_P, ADJ_P_AFTER) for m in rx.finditer(text)), key=lambda m: m.start())
+        a = next((a for m in hits for a in [_adjusted(m, text)] if a), None)
+        if a:
+            out.append(a)
+            break
+    return out
+
+
+def _adjusted_cols(header: list[str], cur: dict) -> list[int]:
+    """A table's columns of adjusted p-values: a header that names a correction and a p or q ('Holm p', 'BH q (20d)',
+    'Romano-Wolf p', 'adj. p', 'p (Holm, 4 tests)'), or only a correction ('Holm', 'BH') beside a p column. Not a column
+    that states something else first ('Gap (t; Holm p)')."""
+    has_p = any(n == "p_value" and not ADJ_HEADER.search(C._clean_md(header[k])) for k, n in cur.items())
+    out = []
+    for k, h in enumerate(header):
+        clean = C._clean_md(h)
+        base = _strip_unit(clean)
+        if not k or len(base) > 30:
+            continue
+        if re.fullmatch(r"[pq](?:[- ]?values?)?", base, re.I) and ADJ_HEADER.search(clean):
+            out.append(k)
+        elif ADJ_HEADER.search(base) and (re.search(r"(?:^|[\s_-])[pq](?:[- ]?values?)?$", base, re.I)
+                                          or re.fullmatch(r"p[_-]?adj(?:usted)?", base, re.I)):
+            out.append(k)
+        elif has_p and re.fullmatch(r"holm|bonferroni|šidák|sidak|hochberg|bh|fdr|romano[- ]wolf|westfall[- ]young", base, re.I):
+            out.append(k)
+    return out
+
+
+def _adjusted_cells(cells: list[str], header: list[str], cols: list[int], src: int | None = None,
+                    cur: dict | None = None) -> list[dict]:
+    """The adjusted p-value of a table row in its adjusted-p columns ('< 0.001', '0.41'), the first one stated. A table
+    with a group of such columns for each statistic ('Gap [95%] | p | Holm p | IC gap (t) | Holm p') gives a row the
+    group of the column its t or p came from (src): the group right after it, with only p or t columns between, or the
+    rest of the group src is in. A row whose group is unclear gets none."""
+    cur = cur or {}
+    groups: list[list[int]] = []
+    for k in cols:                                         # columns with only p columns between them are one group
+        if groups and all(cur.get(j) == "p_value" for j in range(groups[-1][-1] + 1, k)):
+            groups[-1].append(k)
+        else:
+            groups.append([k])
+    if len(groups) > 1:
+        if src is None:
+            return []
+        g = next((g for g in groups if g[-1] >= src and (src in g or all(cur.get(j) in ("t_stat", "p_value")
+                                                                        for j in range(src + 1, g[0])))), None)
+        cols = [k for k in g if k >= src] if g else []
+    for k in cols:
+        text = C._clean_md(cells[k])
+        m = re.match(r"\s*(<=|>=|<|>|≤|≥|=)?\s*(\d+(?:\.\d+)?(?:e[-−]?\d+)?)(?![\d%]|\.\d)", text, re.I)
+        v = C.to_float(m.group(2).replace("−", "-")) if m else None
+        if v is not None and 0 <= v <= 1:
+            col = C._clean_md(header[k])
+            return [{"method": _method(col), "p": v, "p_text": m.group(2), "bound": m.group(1), "quote": f"{col} {text}"[:300]}]
+    return []
+
+
+def failed_correction(e: Experiment) -> dict | None:
+    """The correction its write-up states for a result when the adjusted p-value is 0.05 or more ('Holm p 0.41'): a bound
+    below ('Holm p < 0.10') is no failure."""
+    for a in stated_corrections(e):
+        if a.get("bound") not in ("<", "<=", "≤") and a["p"] >= 0.05 and not (a.get("bound") in (">", ">=", "≥") and a["p"] < 0.05):
+            return a
+    return None
+
+
+def _numbers(text: str) -> set[str]:
+    return {f"{abs(float(n)):.3g}" for n in re.findall(r"\d+\.\d+", text or "")}
+
+
+def link_restatements(exps: list[Experiment]) -> None:
+    """Results of one document that restate each other. A table row under an exploratory heading that repeats a row of
+    its document outside that part (the full book beside the same book without two names: every number of it, two or
+    more, in a row whose label shares a word with its own) is a reference to it, not a post hoc result: it gets
+    extra['reference'] = True and the heading does not count (said_post_hoc). A sentence that restates a table row
+    passes on what it says of the result: the row gets extra['restated'] = [{'line', 'post_hoc', 'correction'}]. A
+    sentence restates a row when every statistic it states is the row's and another number of its clause is in the row
+    ('Paired buys: 15.2% alpha, t +2.71' and the row '... | 15.2% | +2.71 | ...'). Only what the sentence itself says
+    passes on, not its heading."""
+    tables = [r for r in exps if r.source_kind == "report_table"]
+    homes = [r for r in tables if not said_post_hoc(r)]
+    for r in tables:
+        ph = said_post_hoc(r)
+        own = {k: f"{v:.3g}" for k, v in r.metrics.items() if isinstance(v, (int, float))}
+        if not ph or ph[1] != "section" or len(own) < 2 or not set(own) - {"n_obs"}:
+            continue
+        words = _label_words(_row_label(r))
+        for h in homes:
+            hm = {k: f"{v:.3g}" for k, v in h.metrics.items() if isinstance(v, (int, float))}
+            if all(hm.get(k) == v for k, v in own.items()) and words & _label_words(_row_label(h)):
+                r.extra["reference"] = True
+                break
+    for t in exps:
+        if t.source_kind not in ("text", "hypothesis") or not tables:
+            continue
+        ph = said_post_hoc(t)
+        ph = ph[0] if ph and ph[1] == "sentence" else None
+        fc = failed_correction(t)
+        stats = {k: f"{v:.3g}" for k, v in t.metrics.items() if isinstance(v, (int, float)) and k != "n_obs"}
+        if not (ph or fc) or not stats:
+            continue
+        others = _numbers(_own_text(t)[1]) - {f"{abs(float(v)):.3g}" for v in stats.values()}
+        for r in tables:
+            rm = {k: f"{v:.3g}" for k, v in r.metrics.items() if isinstance(v, (int, float))}
+            if all(rm.get(k) == v for k, v in stats.items()) and others & _numbers((r.extra or {}).get("row") or ""):
+                r.extra.setdefault("restated", []).append({"line": t.line, "post_hoc": ph, "correction": fc})
+
+
 # ----------------------------------------------------------------------------------------- results files
 def _flatten(d, prefix="", depth=0, out=None):
     out = {} if out is None else out
@@ -787,6 +1066,7 @@ def from_markdown_tables(text: str, rel: str, max_tables: int = 40, max_rows: in
                 # a column that names no statistic but says its brackets hold t ('Slope, bp (t)'): '+125 (2.15)'
                 tcols = [k for k, h in enumerate(header) if k and k not in mcols and k not in old and k not in gcols
                          and HEADER_T.search(h)]
+                acols = [k for k in _adjusted_cols(header, cur) if k not in old and k not in gcols]
                 rows = []
                 for ln, cells in body[:max_rows]:
                     if len(cells) != len(header):
@@ -807,9 +1087,11 @@ def from_markdown_tables(text: str, rel: str, max_tables: int = 40, max_rows: in
                     if col and not set(metrics) - {"t_stat", "p_value", "n_obs"} and not BARE_STAT.fullmatch(_strip_unit(col)):
                         label += f" — {col}"
                     verdict = section_verdict(heading) or (table_verdict(C._clean_md(cells[vcol]))[0] if vcol is not None else None)
+                    adj = _adjusted_cells(cells, header, acols, src, cur)
                     out.append(Experiment(name=f"{heading or 'Table'} — {label}"[:200], source_kind="report_table",
                                           metrics=metrics, verdict=verdict, location=rel, line=ln, variant_of=heading or None,
-                                          extra={"columns": header[:12], "section": section, "row": " | ".join(tx)}))
+                                          extra={"columns": header[:12], "section": section, "row": " | ".join(tx),
+                                                 **({"adjusted_p": adj} if adj else {})}))
             elif body:
                 found = _inline_table(heading, header, body, mcols, rel, max_rows, skip=gcols)
                 for x in found:

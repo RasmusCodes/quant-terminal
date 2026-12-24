@@ -319,6 +319,7 @@ def extract_from_text_doc(ctx: Ctx, *, doc_id: int, project_id: int | None, sour
     if exps:
         ctxd = X.doc_context(parsed.text or "")
         ctxd["bars"] = X.stated_bars(chunks)           # the significance bars the write-up sets itself, by section
+        X.link_restatements(exps)                      # a sentence that restates a table row passes on what it says of it
         for e in exps:
             store_experiment(ctx, e, project_id, doc_id, doc_key, ctxd, parsed.date)
     finalize_document(db, doc_id)
@@ -365,6 +366,20 @@ def store_experiment(ctx: Ctx, e: X.Experiment, project_id, doc_id, doc_key: str
     if bar and isinstance(t, (int, float)) and abs(t) < bar["value"]:
         flags.append({"flag": "below_author_bar", "status": "detected", "bar": bar["value"],
                       "detail": f"Below the bar its write-up sets (t {bar['value']:g}): {bar['sentence'][:240]}"})
+    # what its write-up says against it: post hoc or exploratory ('Post hoc: gadget window'), or an adjusted p-value of
+    # 0.05 or more ('Holm p 0.41'), in its own words or in a sentence of the document that restates it
+    restated = (e.extra or {}).get("restated") or []
+    # (where: its own table row, a heading above it, or its own sentence or one that restates it)
+    said = X.said_post_hoc(e) or next(((r["post_hoc"], "sentence") for r in restated if r.get("post_hoc")), None)
+    if said:
+        flags.append({"flag": "post_hoc", "status": "detected", "where": said[1],
+                      "detail": f"Its write-up calls it post hoc or exploratory: {said[0]}"})
+    failed = X.failed_correction(e) or next((dict(r["correction"], line=r["line"]) for r in restated if r.get("correction")), None)
+    if failed:
+        where = f" (line {failed['line']})" if failed.get("line") else ""
+        flags.append({"flag": "fails_correction", "status": "detected", "method": failed["method"], "p": failed["p"],
+                      "p_text": failed["p_text"],
+                      "detail": f"Its write-up's {failed['method']} correction gives p {failed['p_text']}{where}: {failed['quote']}"})
     repro = {"preregistered": ctxd.get("preregistered"), "oos_scope": oos_scope}
     if bar:
         repro["bar"] = bar["value"]

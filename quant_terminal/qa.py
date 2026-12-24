@@ -647,7 +647,16 @@ class Answerer:
             if any(f["flag"] == "in_sample_only" and f["status"] == "detected" for f in fl):
                 in_sample += 1              # its write-up calls it in-sample, or its table column is a training or validation
                 continue                    # sample, whatever its heading says ('walk-forward ...')
-            flags = {f["flag"] for f in fl} - {"below_author_bar"}     # compared below with the t of all copies
+            flags = {f["flag"] for f in fl} - {"below_author_bar", "post_hoc", "fails_correction"}
+            # what its write-up says against it, in any copy: post hoc or exploratory, or an adjusted p-value of 0.05 or
+            # more (the largest, if its copies state several). (Its own bar is compared below with the t of all copies.)
+            post_hoc = any(f["flag"] == "post_hoc" for f in fl)
+            failed = max((f for f in fl if f["flag"] == "fails_correction"), key=lambda f: f.get("p") or 0, default=None)
+            if post_hoc:
+                flags.add("post hoc by its write-up")
+            if failed:
+                flags.add(f"fails its write-up's {failed.get('method') or 'multiple-testing'} correction "
+                          f"(p {failed.get('p_text') or failed.get('p')})")
             if why == "few":
                 flags.add(f"fewer than {MIN_OBS} observations")
             sig, weak = self._significant(m)
@@ -671,8 +680,8 @@ class Answerer:
             positive = (m.get("alpha", 0) or 0) > 0 or (m.get("sharpe", 0) or 0) > 0 or (m.get("ic", 0) or 0) > 0 or (m.get("ann_return", 0) or 0) > 0
             if why in ("failed", "loss"):
                 failing.append(item)        # its own words or verdict say it did not work ('no edge', 'just short of the bar')
-            elif (sig and positive and why is None and earns and not short_of_bar and costs == "stated"
-                  and not ({"synthetic_data", "holdout_reuse"} & flags)):
+            elif (sig and positive and why is None and earns and not short_of_bar and costs == "stated" and not post_hoc
+                  and not failed and not ({"synthetic_data", "holdout_reuse"} & flags)):
                 passing.append(item)
             elif (sig or weak) and positive:
                 near.append(item)
@@ -681,9 +690,9 @@ class Answerer:
         ev, lines = [], []
         lines.append(f"Out of {len(rows)} extracted experiments, {len(passing)} show positive, statistically significant "
                      "out-of-sample returns after stated costs that clear any bar their write-up sets, with no red flag; "
-                     f"{len(near)} are borderline (weak, short of their write-up's bar, an IC without a return, or costs not "
-                     f"stated as net); {len(failing)} out-of-sample tests were negative or rejected; "
-                     f"{untested} return results have no out-of-sample language.")
+                     f"{len(near)} are borderline (weak, short of their write-up's bar, post hoc, failing their write-up's "
+                     f"multiple-testing correction, an IC without a return, or costs not stated as net); {len(failing)} "
+                     f"out-of-sample tests were negative or rejected; {untested} return results have no out-of-sample language.")
 
         def fmt(r, m, flags, costs):
             ms = ", ".join(f"{k} {v:g}" for k, v in m.items() if k in ("alpha", "sharpe", "t_stat", "p_value", "ic", "ann_return"))
@@ -705,9 +714,10 @@ class Answerer:
                         "a 'passing' label means the text and numbers meet the rule (t >= 2, or p < 0.05 where no t-statistic is "
                         "stated, and at least the bar the write-up sets itself, such as a Bonferroni t; a return such as a Sharpe "
                         "ratio or alpha, not only an IC; costs stated, or the result's own words say net of costs, where its "
-                        "document reports both; no red flag), not that the result is independently replicated. Results their "
-                        "write-up calls in-sample are not counted as out-of-sample tests. One result written to several files "
-                        "counts once."]
+                        "document reports both; not called post hoc or exploratory by its write-up, and no adjusted p-value "
+                        "of 0.05 or more from a multiple-testing correction its write-up applies, such as Holm's; no red "
+                        "flag), not that the result is independently replicated. Results their write-up calls in-sample are "
+                        "not counted as out-of-sample tests. One result written to several files counts once."]
         if invalid:
             res["notes"].append(f"{invalid} results their author marked invalid (or produced by a bug the author named) were left out.")
         if placebo:

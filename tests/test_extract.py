@@ -505,3 +505,105 @@ def test_a_result_its_write_up_calls_in_sample_is_in_sample():
     for s in ("In-sample results set the window length; the holdout Sharpe is 0.7 (t 2.5).",
               "Pick a split date: data before it is in-sample, data after it is the holdout."):
         assert not X.IN_SAMPLE_SAID.search(s), s
+
+
+GADGET_NOTE = (                                                                               # a made-up note
+    "# Gadget order-flow note\n\n## 4. Results\n\n### 4.1 Registered books\n\n"
+    "| Book | Return/yr | t | Factor α/yr | α t | Other: α/yr | Other: α t |\n|---|---:|---:|---:|---:|---:|---:|\n"
+    "| Paired buys, 6m | 0.9% | +0.35 | 15.2% | +2.71 | -0.4% | -0.22 |\n"
+    "| Post hoc: gadget window | 2.6% | +2.28 | 2.4% | +2.19 | 1.0% | +2.44 |\n\n"
+    "### 4.2 Book results\n\n"
+    "- **Paired buys:** 15.2% alpha, t +2.71. That does not hold for gadgets, and its Bonferroni p-value is 0.84.\n"
+    "- **Gadget sells:** a short-minus-long gadget book earns 5.4% a year (t +1.81). With three names a side it is\n"
+    "  not significant (Holm p 0.33).\n"
+    "- **Gadget buys:** 9.1% alpha, t +2.60. But it leans on two names, and its edge came from one quarter (exploratory).\n\n"
+    "It held as registered (one-sided p = 0.002), and a post-hoc look at the fills agrees.\n\n"
+    "In the exploratory window the widget gain is +0.15 (p = 0.07) and 1.6% a year (t 1.8).\n\n"
+    "The gadget calendar rule earns 1.8% a year (t 2.3). That split was chosen after seeing the data.\n\n"
+    "### 4.3 Widget checks (exploratory)\n\n"
+    "| Book | Sharpe | t |\n|---|---:|---:|\n| widget-only book | 0.44 | 2.10 |\n| every widget book | 0.52 | 2.60 |\n"
+    "| gadget pairs | 0.31 | 2.05 |\n\n"
+    "### 4.4 Robustness\n\n"
+    "| Check | Sharpe | t |\n|---|---:|---:|\n| excluding names from the exploratory sample | 0.31 | 2.05 |\n"
+    "| all widget books | 0.52 | 2.60 |\n\n"
+    "### 4.5 Registered and exploratory widget tests\n\n"
+    "| Book | Sharpe | t |\n|---|---:|---:|\n| gadget-only book | 0.29 | 2.20 |\n")
+
+
+def _gadget_results():
+    tables = X.from_markdown_tables(GADGET_NOTE, "reports/note.md")
+    text = X.from_text(chunk_text(GADGET_NOTE), "reports/note.md")
+    return {e.name.split(" — ")[-1]: e for e in tables}, {e.extra["statement"][:16]: e for e in text}
+
+
+def test_a_result_its_write_up_calls_post_hoc_or_exploratory():
+    tables, text = _gadget_results()
+    marked = {k: X.said_post_hoc(e) for k, e in {**tables, **text}.items() if X.said_post_hoc(e)}
+    assert set(marked) == {"Post hoc: gadget window", "Post hoc: gadget window (Factor)", "Post hoc: gadget window (Other)",
+                           "widget-only book", "every widget book", "gadget pairs", "In the explorato", "The gadget calen"}
+    assert marked["Post hoc: gadget window (Factor)"] == ("4.1 Registered books — Post hoc: gadget window (Factor)", "row")
+    assert marked["widget-only book"] == ("4.3 Widget checks (exploratory)", "section")
+    assert marked["In the explorato"] == ("In the exploratory window the widget gain is +0.15", "sentence")
+    assert marked["The gadget calen"] == ("That split was chosen after seeing the data.", "sentence")
+    # a later check ('..., and a post-hoc look'), another sample ('excluding names from the exploratory sample'), a
+    # heading that names both kinds and a comment's bracket on another clause ('... from one quarter (exploratory).')
+    # mark nothing
+    assert "It held as regis" in text and "excluding names from the exploratory sample" in tables
+    assert "gadget-only book" in tables and "Gadget buys: 9.1" in text
+    # a row of the exploratory part that repeats a row of the note outside it ('every widget book', 'all widget books')
+    # is a reference; the same numbers under another label ('gadget pairs') are not
+    X.link_restatements(list(tables.values()) + list(text.values()))
+    assert tables["every widget book"].extra["reference"] and X.said_post_hoc(tables["every widget book"]) is None
+    assert X.said_post_hoc(tables["gadget pairs"])[1] == "section" and X.said_post_hoc(tables["widget-only book"])
+    assert "reference" not in tables["all widget books"].extra
+
+
+CORRECTION_NOTE = (                                                                           # a made-up note
+    "## Results\n\n"
+    "The widget book earns 3.6% a year (t 2.5; Holm p 0.27) against 2.8% for gadgets.\n\n"
+    "A gain counts when it is positive with Holm p < 0.05 and t = 2.0 or more.\n\n"
+    "The widget strategy has Sharpe 0.62 against BH 0.58 (p = 0.31).\n\n"
+    "The widget spread beats the gadget spread (t = 2.2); gadget-only returns are 3% a year (Holm p 0.30).\n\n"
+    "The carry book earns 1.9% a year (t 2.3, Holm p 0.012).\n\n"
+    "## Multiple testing\n\n"
+    "| Test | t | raw p | Holm | BH |\n|---|---:|---:|---:|---:|\n"
+    "| widget:9m | 3.30 | 0.001 | 0.024 | 0.015 |\n| gadget:3m | 2.20 | 0.028 | 0.240 | 0.110 |\n\n"
+    "| Segment | Trades | PnL (c) | 95% CI | Holm p |\n|---|---:|---:|---|---:|\n"
+    "| widgets | 210 | +0.8 | -0.3 to +1.9 | 0.41 |\n| gadgets | 190 | +2.1 | +0.9 to +3.3 | < 0.001 |\n\n"
+    "| Method | Net Sharpe | t | Gap (t; Holm p) |\n|---|---:|---:|---|\n| widget blend | 0.64 | 2.4 | +0.18 (2.0; 0.15) |\n")
+
+
+def test_an_adjusted_p_value_of_its_own_that_fails_its_correction():
+    exps = X.from_markdown_tables(CORRECTION_NOTE, "c.md") + X.from_text(chunk_text(CORRECTION_NOTE), "c.md")
+    failed = {(e.extra.get("statement") or e.name.split(" — ")[-1])[:16]: X.failed_correction(e) for e in exps}
+    assert {k: (a["method"], a["p"]) for k, a in failed.items() if a} == {
+        "The widget book ": ("Holm", 0.27), "gadget:3m": ("Holm", 0.24), "widgets": ("Holm", 0.41)}
+    # a bound states a rule or a pass; a buy-and-hold figure, another clause's p and a combined column are not its own
+    for k in ("A gain counts wh", "The widget strat", "The widget sprea", "The carry book e", "widget:9m", "gadgets",
+              "widget blend"):
+        assert k in failed and failed[k] is None, k
+    # a comment after the result speaks of it ('With three names a side it is not significant (Holm p 0.33)')
+    _, text = _gadget_results()
+    assert X.failed_correction(text["Gadget sells: a "])["p_text"] == "0.33"
+    assert X.failed_correction(text["It held as regis"]) is None
+
+
+def test_a_table_with_a_holm_column_for_each_statistic():
+    note = ("## Blends\n\n| Blend | Sharpe gap [95%] | p | Holm p | IC gap (t) | Holm p |\n|---|---|---:|---:|---|---:|\n"
+            "| widget mix | +0.10 [-0.10, 0.30] | 0.30 | 0.90 | +0.0050 (2.40) | 0.12 |\n"
+            "| gadget mix | +0.40 [0.10, 0.70] | 0.004 | 0.03 | +0.0010 (0.50) | 0.80 |\n")       # made-up figures
+    rows = {e.name.split(" — ")[1]: e for e in X.from_markdown_tables(note, "b.md")}
+    # each row's t is its IC gap's: the Holm p after that column is the row's, not the Sharpe gap's before it
+    assert {k: (e.metrics["t_stat"], X.failed_correction(e)["p_text"]) for k, e in rows.items()} == {
+        "widget mix": (2.4, "0.12"), "gadget mix": (0.5, "0.80")}
+
+
+def test_a_sentence_passes_what_it_says_to_the_table_row_it_restates():
+    tables, text = _gadget_results()
+    X.link_restatements(list(tables.values()) + list(text.values()))
+    said = tables["Paired buys, 6m (Factor)"].extra["restated"]
+    assert [(r["correction"]["method"], r["correction"]["p_text"], r["post_hoc"]) for r in said] == [("Bonferroni", "0.84", None)]
+    assert X.failed_correction(text["Paired buys: 15."])["quote"] == ("That does not hold for gadgets, and its Bonferroni "
+                                                                       "p-value is 0.84.")
+    for k in ("Paired buys, 6m", "Paired buys, 6m (Other)"):                  # other statistics: other results
+        assert "restated" not in tables[k].extra, k

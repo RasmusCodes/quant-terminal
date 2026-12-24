@@ -207,6 +207,48 @@ def test_a_tables_test_column_is_out_of_sample_and_its_validation_column_is_not(
                           "validation column.") for n in res["notes"])
 
 
+def test_post_hoc_results_and_failed_corrections_are_marked_and_do_not_pass(tmp_path, monkeypatch):
+    from quant_terminal import sync
+    proj = tmp_path / "ws" / "flow-lab"                                                    # a made-up project
+    (proj / "reports").mkdir(parents=True)
+    (proj / "README.md").write_text("# Flow lab\n\nGadget order-flow research.\n", encoding="utf-8")
+    (proj / "quant-terminal.yaml").write_text("name: Flow lab\ncategory: quant_trading\n", encoding="utf-8")
+    (proj / "reports" / "note.md").write_text(
+        "# Gadget order-flow note\n\nAll figures are net of costs.\n\n## Out-of-sample results\n\n"
+        "| Book | Return/yr | t | Factor α/yr | α t | Other: α/yr | Other: α t |\n|---|---:|---:|---:|---:|---:|---:|\n"
+        "| Widget buys, 1m | 3.1% | +0.80 | 4.4% | +3.20 | -0.2% | -0.15 |\n"
+        "| Paired buys, 6m | 0.9% | +0.35 | 15.2% | +2.71 | -0.4% | -0.22 |\n"
+        "| Post hoc: gadget window | 2.6% | +2.28 | 2.4% | +2.39 | -1.0% | -0.44 |\n\n"
+        "## Book results\n\n"
+        "- **Paired buys:** 15.2% alpha, t +2.71. That does not hold for gadgets, and its Bonferroni p-value is 0.84.\n\n"
+        "## Without the two largest names (exploratory)\n\n"                  # the first row repeats a registered one
+        "| Book | Alpha/yr | t |\n|---|---:|---:|\n| Widget buys, 1m | 4.4% | +3.20 |\n"
+        "| Widget buys without the two | 1.2% | +0.90 |\n",
+        encoding="utf-8")
+    s = _settings(tmp_path, monkeypatch)
+    assert sync.run(s, trigger="test", only={"local"})["status"] in ("ok", "partial")
+    db = DB(s.db_path)
+    res = Answerer(db, s).h_oos_alpha("Which strategies work out of sample?", NONE)
+    passing = res["answer"].split("**Passing**")[1].split("**Borderline")[0]
+    near = res["answer"].split("**Borderline / incomplete**")[1].splitlines()
+
+    def line(words):
+        return next(ln for ln in near if words in ln)
+    assert "Widget buys, 1m (Factor)" in passing and passing.count("\n- ") == 1
+    assert "flags: fails its write-up's Bonferroni correction (p 0.84)" in line("Paired buys, 6m (Factor)")
+    assert "flags: post hoc by its write-up" in line("Post hoc: gadget window (Factor)")
+    assert "flags: post hoc by its write-up" in line("Post hoc: gadget window [")           # the row's own return
+    row = db.one("SELECT flags FROM experiments WHERE name LIKE '%Paired buys, 6m (Factor)'")
+    failed = next(f for f in json.loads(row["flags"]) if f["flag"] == "fails_correction")
+    assert failed["p"] == 0.84 and failed["detail"].startswith("Its write-up's Bonferroni correction gives p 0.84 (line ")
+    # the exploratory part's copy of the passing result is a reference to it; its own result is post hoc
+    def post_hoc(row):
+        name = f"Without the two largest names (exploratory) — {row}"
+        flags = json.loads(db.one("SELECT flags FROM experiments WHERE name=?", (name,))["flags"])
+        return [f.get("where") for f in flags if f["flag"] == "post_hoc"]
+    assert post_hoc("Widget buys, 1m") == [] and post_hoc("Widget buys without the two") == ["section"]
+
+
 def test_a_result_whose_report_states_costs_is_not_flagged_for_its_bare_table(tmp_path, monkeypatch):
     s = _settings(tmp_path, monkeypatch)
     db = DB(s.db_path)
